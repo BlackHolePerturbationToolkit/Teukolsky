@@ -194,11 +194,14 @@ mstWronskianError[R_Association, s_Integer, a_, \[Omega]_, wp_] :=
 
 
 (* The losses measured while evaluating MST solutions (keyed by series core, see withLossRecording in the MST
-   package), appended to their MSTRadialIn and MSTRadialUp as the argument those take for them *)
+   package), added to the last argument of their MSTRadialIn and MSTRadialUp, which may already carry the
+   padding of the mode *)
 attachLosses[res_Association, losses_Association] := attachLosses[#, losses] & /@ res;
 attachLosses[TeukolskyRadialFunction[s_, l_, m_, a_, \[Omega]_, assoc_Association], losses_Association] /;
   MatchQ[assoc["RadialFunction"], _Teukolsky`MST`MST`Private`MSTRadialIn | _Teukolsky`MST`MST`Private`MSTRadialUp] && Length[assoc["RadialFunction"]] >= 9 :=
-  TeukolskyRadialFunction[s, l, m, a, \[Omega], Append[assoc, "RadialFunction" -> Append[Take[assoc["RadialFunction"], 9], losses]]];
+  With[{f = assoc["RadialFunction"]},
+    TeukolskyRadialFunction[s, l, m, a, \[Omega], Append[assoc, "RadialFunction" ->
+      Append[Take[f, 9], Join[If[Length[f] >= 10 && AssociationQ[f[[10]]], f[[10]], <||>], losses]]]]];
 attachLosses[f_, _] := f;
 
 (* The unscaled MST amplitudes at working precision p, with the eigenvalue and the renormalized angular
@@ -594,10 +597,13 @@ TeukolskyRadialMST[s_Integer, l_Integer, m_Integer, a_, \[Omega]_, \[Lambda]_, \
     ]
   ];
 
-  (* Solution functions for the specified boundary conditions *)
-  solFuncs =
-    <|"In" :> Teukolsky`MST`MST`Private`MSTRadialIn[s,l,m,a,2\[Omega],\[Nu],\[Lambda],norms["In", normalisationKey[norms["In"], "In"]], {wp, prec, acc}],
-      "Up" :> Teukolsky`MST`MST`Private`MSTRadialUp[s,l,m,a,2\[Omega],\[Nu],\[Lambda],norms["Up", "Transmission"], {wp, prec, acc}]|>;
+  (* Solution functions for the specified boundary conditions. The padding a Wronskian check has set for the
+     mode goes with them, since they are evaluated lazily and the mode may have been evicted from the bounded
+     table of paddings by then (see $functionLosses in the MST package). *)
+  solFuncs = With[{extra = Teukolsky`MST`MST`Private`modePadding[s, l, m, a, 2 \[Omega]]},
+   With[{carried = If[extra > 0, <|"ModePadding" -> extra|>, <||>]},
+    <|"In" :> Teukolsky`MST`MST`Private`MSTRadialIn[s,l,m,a,2\[Omega],\[Nu],\[Lambda],norms["In", normalisationKey[norms["In"], "In"]], {wp, prec, acc}, carried],
+      "Up" :> Teukolsky`MST`MST`Private`MSTRadialUp[s,l,m,a,2\[Omega],\[Nu],\[Lambda],norms["Up", "Transmission"], {wp, prec, acc}, carried]|>]];
   solFuncs = Lookup[solFuncs, BCs];
 
   (* Select normalisation coefficients for the specified boundary conditions *)

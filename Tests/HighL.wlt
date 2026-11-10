@@ -112,6 +112,21 @@ VerificationTest[
   TestID -> "Radial functions under the barrier are right at the particle without the loss cache"
 ]
 
+(* The padding a Wronskian check sets for a mode goes with its radial functions, which are evaluated lazily:
+   they keep it when the mode has been evicted from the bounded table of paddings by then *)
+VerificationTest[
+  Module[{aa = N[1/2, 32], w = N[1/2, 32], R, carried},
+    Teukolsky`MST`MST`Private`setModePadding[-2, 2, 2, aa, 2 w, 40];
+    R = TeukolskyRadial[-2, 2, 2, aa, w];
+    carried = Last[R["In"][[-1]]["RadialFunction"]]["ModePadding"];
+    Teukolsky`MST`MST`Private`$modePadding = <||>;
+    R["In"][N[5, 32]];
+    {carried, Teukolsky`MST`MST`Private`$lastPaddingPrecision >= 32 + 40}
+  ],
+  {40, True},
+  TestID -> "Radial functions keep the padding of their mode"
+]
+
 (* the bounded caches evict their oldest entry for a new key, and none for a key they hold *)
 VerificationTest[
   Module[{c = <||>},
