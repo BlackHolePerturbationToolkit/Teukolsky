@@ -91,3 +91,23 @@ VerificationTest[
   TestID -> "Flux of a mode under the barrier does not depend on the state of the loss cache"
 ]
 
+(* the losses measured by the Wronskian check of TeukolskyRadial go with the radial functions, so that they are
+   evaluated correctly at the particle with the loss cache empty; without them (as a function built without the
+   check would be) the first evaluation at the particle is wrong, and the Wronskian check of the source
+   convolution at the particle detects it and repairs it with more working precision *)
+VerificationTest[
+  Module[{Om = SetPrecision[413/2000, 28]^(3/2), aa = SetPrecision[10^-6, 28], orbit, r0, R, R0, ref, strip, empty},
+    orbit = KerrGeoOrbit[aa, (1/Om - aa)^(2/3), 0, 1];
+    r0 = orbit["p"];
+    R = TeukolskyPointParticleMode[-2, 19, 19, 0, 0, orbit]["RadialFunctions"];
+    ref = TeukolskyRadial[-2, 19, 19, SetPrecision[aa, 60], SetPrecision[19 Om, 60], WorkingPrecision -> 58]["In"][SetPrecision[r0, 60], {0, 1}];
+    strip = Function[F, TeukolskyRadialFunction @@ Append[Most[List @@ F], Append[Last[F], "RadialFunction" -> Take[Last[F]["RadialFunction"], 9]]]];
+    R0 = strip /@ R;
+    empty = Function[Teukolsky`MST`MST`Private`$lossCache = <||>];
+    {Length[R["In"][[-1]]["RadialFunction"]] > 9,
+     empty[]; Max[Abs[R["In"][r0, {0, 1}]/ref - 1]] < 10^-20,
+     empty[]; Max[Abs[Teukolsky`ConvolveSource`Private`checkedRadial[R0, r0]["In"]/ref - 1]] < 10^-20}
+  ],
+  {True, True, True},
+  TestID -> "Radial functions under the barrier are right at the particle without the loss cache"
+]

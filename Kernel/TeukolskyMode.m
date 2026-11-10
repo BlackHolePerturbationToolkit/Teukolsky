@@ -61,6 +61,9 @@ TeukolskyPointParticleMode::mino = "Orbit parametrization \"`1`\" is not current
 TeukolskyPointParticleMode::sopt = "Option `1` not supported for static (\[Omega]=0) modes.";
 
 
+TeukolskyPointParticleMode::wronsk = "The radial functions at r = `1` satisfy the Wronskian identity only to a relative accuracy of `2`; their precision, and that of the mode amplitudes, has been lowered accordingly.";
+
+
 (* ::Subsection::Closed:: *)
 (*Begin Private section*)
 
