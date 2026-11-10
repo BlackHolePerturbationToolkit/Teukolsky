@@ -1151,6 +1151,9 @@ $modePadding = <||>;
    conjugate partner (-m, -Conjugate[epsilon]), to which MSTRadialIn, MSTRadialUp and Amplitudes map such a
    mode (see conjugateRules), so that a padding set by the Wronskian check of TeukolskyRadial under the
    original key is seen by the evaluations. *)
+(* The radial functions are evaluated lazily, long after the check that set the padding: the master package
+   therefore also stores the padding in them, as "ModePadding" in their last argument (see $functionLosses),
+   and an evaluation uses the larger of that and the padding held here. *)
 paddingKey[s_, l_, m_, q_, \[Epsilon]_] := If[Re[\[Epsilon]] < 0, {s, l, -m, q, -Conjugate[\[Epsilon]]}, {s, l, m, q, \[Epsilon]}];
 modePadding[s_, l_, m_, q_, \[Epsilon]_] := Lookup[$modePadding, Key[paddingKey[s, l, m, q, \[Epsilon]]], 0];
 setModePadding[s_, l_, m_, q_, \[Epsilon]_, extra_] := boundedInsert[$modePadding, paddingKey[s, l, m, q, \[Epsilon]], extra];
@@ -1173,7 +1176,9 @@ mstPaddedEvaluation[core_, {s_, l_, m_, q_, \[Epsilon]_, \[Nu]_, \[Lambda]_, nor
     target = $MachinePrecision; p = $MachinePrecision + 4;,
     target = wp; p = wp;
   ];
-  p += modePadding[s, l, m, q, \[Epsilon]];
+  (* the padding of the mode is also kept with its radial functions (bound to $functionLosses while they are
+     evaluated), so that it survives the eviction of the mode from $modePadding *)
+  p += Max[modePadding[s, l, m, q, \[Epsilon]], Lookup[$functionLosses, "ModePadding", 0]];
   If[NumericQ[p0], p = Max[p, p0]];
   p = Ceiling[p];   (* an integer, so that 10^-prec below stays exact (10^-318. would underflow) *)
   (* The normalisation is kept out of the padding: it is an overall divisor, applied once the series have
