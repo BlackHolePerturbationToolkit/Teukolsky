@@ -174,7 +174,9 @@ upBoundaryFromRadii[s_, \[Lambda]_, l_, m_, a_, \[Omega]_, amps_, \[Nu]_, rval_,
      chosen for stability (see TeukolskyRadialNumericalIntegration), so they are reused for any radius below *)
   If[ListQ[cached] && rmax <= cached[[3]] && (method === "Series" || cached[[3]] <= rmax + 20), Return[cached]];
   bc = TeukolskyUpBC[s, \[Lambda], l, m, a, \[Omega], amps, \[Nu], Lookup[{ndsolveopts}, {WorkingPrecision, PrecisionGoal, AccuracyGoal}], rmax + 1, method];
-  If[Length[$upBoundaryCache] >= 50, $upBoundaryCache = <||>];
+  (* the cache holds the 50 entries most recently added: a new key evicts the oldest one (Associations keep the
+     order of insertion) instead of emptying it *)
+  If[!KeyExistsQ[$upBoundaryCache, key] && Length[$upBoundaryCache] >= 50, $upBoundaryCache = Rest[$upBoundaryCache]];
   $upBoundaryCache[key] = bc
  ];
 

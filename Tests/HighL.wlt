@@ -111,3 +111,14 @@ VerificationTest[
   {True, True, True},
   TestID -> "Radial functions under the barrier are right at the particle without the loss cache"
 ]
+
+(* the bounded caches evict their oldest entry for a new key, and none for a key they hold *)
+VerificationTest[
+  Module[{c = <||>},
+    Do[Teukolsky`MST`MST`Private`boundedInsert[c, i, i], {i, 60}];
+    Teukolsky`MST`MST`Private`boundedInsert[c, 30, 0];
+    {Length[c], First[Keys[c]], Last[Keys[c]], c[30]}
+  ],
+  {50, 11, 60, 0},
+  TestID -> "Bounded caches evict their oldest entry"
+]
