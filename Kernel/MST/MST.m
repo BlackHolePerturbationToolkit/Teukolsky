@@ -1226,21 +1226,40 @@ $inRepresentationCache = <||>;
    not depend on the radius. The mode-dependent part measured at every evaluation is cached per mode and
    core, and the next evaluation starts at the predicted padding, with the retry loop still there should
    the prediction fall short. *)
+(* The prediction is not merely an optimisation. For modes deep under their potential barrier (s = -2, l = 19,
+   m = 19, a omega = 3.6e-6, epsilon = 3.57 at r = 4.84, which loses 77 digits) a first pass at the working
+   precision under-reports its own loss: it measured 10 digits there, so the retry loop stopped at 38 digits
+   and returned R_in wrong by 1.2% with 26 digits of tracked precision. Started at the predicted precision
+   the same evaluation is right. The bounded cache below, emptied whenever it is full, therefore made the
+   result depend on how many entries earlier calls had made: when it was emptied between the "Up" and the
+   "In" evaluation of such a mode at the particle, the "In" one ran unpadded. The losses measured by the
+   Wronskian check of TeukolskyRadial (which validates them) are therefore kept with the radial functions
+   themselves, as the last argument of MSTRadialIn and MSTRadialUp, and are bound to $functionLosses while
+   those functions are evaluated, where they take precedence over the cache. *)
 $lossCache = <||>;
+$functionLosses = <||>;
+(* while the Wronskian check runs, the losses it measures are collected here (see withLossRecording) *)
+$lossRecorder = None;
+
+SetAttributes[withLossRecording, HoldFirst];
+withLossRecording[expr_] := Block[{$lossRecorder = <||>}, {expr, $lossRecorder}];
+
+recordLoss[key_, value_] := If[AssociationQ[$lossRecorder], $lossRecorder[key] = value];
 
 seriesLossEstimate[q_, \[Epsilon]_, r_] := 0.8 Abs[\[Epsilon]] (r - (1 + Sqrt[1 - q^2]))/2;
 
 prepaddedEvaluation[core_, params:{s_, l_, m_, q_, \[Epsilon]_, \[Nu]_, \[Lambda]_, norm_}, goals:{wp_, prec_, acc_}, deriv_, r_, maxTries_:4] :=
  Module[{key = {core, s, l, m, q, \[Epsilon], \[Nu], \[Lambda]}, rdep, base, p0, res},
   rdep = If[MemberQ[{mstRadialInSeriesCore, mstRadialUpHorizon}, core], seriesLossEstimate[q, \[Epsilon], r], 0];
-  base = Lookup[$lossCache, Key[key], None];
+  base = Lookup[$functionLosses, Key[core], Lookup[$lossCache, Key[key], None]];
   (* four digits of margin: significance arithmetic overstates the precision of the summed series by a
      digit or so, and the margin keeps the result beyond the requested precision as before *)
   p0 = If[base === None, Automatic, If[wp === MachinePrecision, $MachinePrecision, wp] + base + rdep + 4];
   res = mstPaddedEvaluation[core, params, goals, deriv, r, maxTries, p0];
   If[NumericQ[$lastPaddingLoss],
     If[Length[$lossCache] >= 50, $lossCache = <||>];
-    $lossCache[key] = Max[$lastPaddingLoss - rdep, 0]];
+    $lossCache[key] = Max[$lastPaddingLoss - rdep, 0];
+    recordLoss[core, $lossCache[key]]];
   res
  ];
 
@@ -1248,18 +1267,20 @@ mstRadialInEvaluate[params:{s_, l_, m_, q_, \[Epsilon]_, \[Nu]_, \[Lambda]_, nor
  Module[{rep = mstInRepresentation[q, \[Epsilon], r], key = {s, l, m, q, \[Epsilon], \[Nu], \[Lambda]}, seriesLoss, cached, res},
   If[rep === "Series", Return[prepaddedEvaluation[mstRadialInSeriesCore, params, goals, deriv, r]]];
   seriesLoss = seriesLossEstimate[q, \[Epsilon], r] + 8;
-  cached = Lookup[$inRepresentationCache, Key[key], None];
+  cached = Lookup[$functionLosses, "InRepresentation", Lookup[$inRepresentationCache, Key[key], None]];
   If[cached =!= None && cached > seriesLoss, Return[prepaddedEvaluation[mstRadialInSeriesCore, params, goals, deriv, r]]];
   If[cached =!= None, Return[prepaddedEvaluation[mstInCore[rep], params, goals, deriv, r]]];
   (* first evaluation of this mode: a single pass, to measure the loss *)
   res = mstPaddedEvaluation[mstInCore[rep], params, goals, deriv, r, 1];
   If[Length[$inRepresentationCache] >= 50, $inRepresentationCache = <||>];
   $inRepresentationCache[key] = $lastPaddingLoss;
+  recordLoss["InRepresentation", $lastPaddingLoss];
   If[$lastPaddingLoss > seriesLoss, Return[prepaddedEvaluation[mstRadialInSeriesCore, params, goals, deriv, r]]];
   (* the precision reached is judged from the tracked loss, not from res: at machine precision
      mstPaddedEvaluation returns N[res], whose MachinePrecision says nothing about the digits it carries *)
   If[!allNumericQ[res] || $lastPaddingPrecision - $lastPaddingLoss < If[goals[[1]] === MachinePrecision, $MachinePrecision, goals[[1]]] - 1,
-    res = prepaddedEvaluation[mstInCore[rep], params, goals, deriv, r];
+    res = prepaddedEvaluation[mstInCore[rep], params, goals, deriv, r],
+    If[NumericQ[$lastPaddingLoss], recordLoss[mstInCore[rep], Max[$lastPaddingLoss, 0]]]
   ];
   res
  ];
@@ -1272,25 +1293,25 @@ mstRadialInEvaluate[params:{s_, l_, m_, q_, \[Epsilon]_, \[Nu]_, \[Lambda]_, nor
    which gave "Up" solutions violating this symmetry by O(1) for Re omega < 0), so every evaluation with
    Re epsilon < 0 is mapped to its partner. *)
 conjugateRules[f_Symbol] := (
-  f[s_Integer, l_Integer, m_Integer, q_, \[Epsilon]_, \[Nu]_, \[Lambda]_, norm_, {wp_, prec_, acc_}][r_?NumericQ] /; Re[\[Epsilon]] < 0 :=
-    Conjugate[f[s, l, -m, q, -Conjugate[\[Epsilon]], Conjugate[\[Nu]], Conjugate[\[Lambda]], Conjugate[norm], {wp, prec, acc}][r]];
-  Derivative[1][f[s_Integer, l_Integer, m_Integer, q_, \[Epsilon]_, \[Nu]_, \[Lambda]_, norm_, {wp_, prec_, acc_}]][r_?NumericQ] /; Re[\[Epsilon]] < 0 :=
-    Conjugate[Derivative[1][f[s, l, -m, q, -Conjugate[\[Epsilon]], Conjugate[\[Nu]], Conjugate[\[Lambda]], Conjugate[norm], {wp, prec, acc}]][r]];
-  f[s_Integer, l_Integer, m_Integer, q_, \[Epsilon]_, \[Nu]_, \[Lambda]_, norm_, {wp_, prec_, acc_}][r_?NumericQ, {0, 1}] /; Re[\[Epsilon]] < 0 :=
-    Conjugate[f[s, l, -m, q, -Conjugate[\[Epsilon]], Conjugate[\[Nu]], Conjugate[\[Lambda]], Conjugate[norm], {wp, prec, acc}][r, {0, 1}]];
+  f[s_Integer, l_Integer, m_Integer, q_, \[Epsilon]_, \[Nu]_, \[Lambda]_, norm_, {wp_, prec_, acc_}, losses_:<||>][r_?NumericQ] /; Re[\[Epsilon]] < 0 :=
+    Conjugate[f[s, l, -m, q, -Conjugate[\[Epsilon]], Conjugate[\[Nu]], Conjugate[\[Lambda]], Conjugate[norm], {wp, prec, acc}, losses][r]];
+  Derivative[1][f[s_Integer, l_Integer, m_Integer, q_, \[Epsilon]_, \[Nu]_, \[Lambda]_, norm_, {wp_, prec_, acc_}, losses_:<||>]][r_?NumericQ] /; Re[\[Epsilon]] < 0 :=
+    Conjugate[Derivative[1][f[s, l, -m, q, -Conjugate[\[Epsilon]], Conjugate[\[Nu]], Conjugate[\[Lambda]], Conjugate[norm], {wp, prec, acc}, losses]][r]];
+  f[s_Integer, l_Integer, m_Integer, q_, \[Epsilon]_, \[Nu]_, \[Lambda]_, norm_, {wp_, prec_, acc_}, losses_:<||>][r_?NumericQ, {0, 1}] /; Re[\[Epsilon]] < 0 :=
+    Conjugate[f[s, l, -m, q, -Conjugate[\[Epsilon]], Conjugate[\[Nu]], Conjugate[\[Lambda]], Conjugate[norm], {wp, prec, acc}, losses][r, {0, 1}]];
 );
 conjugateRules /@ {MSTRadialIn, MSTRadialUp};
 
 (* cores taking a derivative order, wrapping the series definitions above *)
 (* Public evaluation: value, first derivative, or both from one summation (f[r, {0, 1}]) *)
-MSTRadialIn[s_Integer, l_Integer, m_Integer, q_, \[Epsilon]_, \[Nu]_, \[Lambda]_, norm_, {wp_, prec_, acc_}][r_?NumericQ] :=
- mstRadialInEvaluate[{s, l, m, q, \[Epsilon], \[Nu], \[Lambda], norm}, {wp, prec, acc}, 0, r];
+MSTRadialIn[s_Integer, l_Integer, m_Integer, q_, \[Epsilon]_, \[Nu]_, \[Lambda]_, norm_, {wp_, prec_, acc_}, losses_:<||>][r_?NumericQ] :=
+ Block[{$functionLosses = losses}, mstRadialInEvaluate[{s, l, m, q, \[Epsilon], \[Nu], \[Lambda], norm}, {wp, prec, acc}, 0, r]];
 
-Derivative[1][MSTRadialIn[s_Integer, l_Integer, m_Integer, q_, \[Epsilon]_, \[Nu]_, \[Lambda]_, norm_, {wp_, prec_, acc_}]][r_?NumericQ] :=
- mstRadialInEvaluate[{s, l, m, q, \[Epsilon], \[Nu], \[Lambda], norm}, {wp, prec, acc}, 1, r];
+Derivative[1][MSTRadialIn[s_Integer, l_Integer, m_Integer, q_, \[Epsilon]_, \[Nu]_, \[Lambda]_, norm_, {wp_, prec_, acc_}, losses_:<||>]][r_?NumericQ] :=
+ Block[{$functionLosses = losses}, mstRadialInEvaluate[{s, l, m, q, \[Epsilon], \[Nu], \[Lambda], norm}, {wp, prec, acc}, 1, r]];
 
-MSTRadialIn[s_Integer, l_Integer, m_Integer, q_, \[Epsilon]_, \[Nu]_, \[Lambda]_, norm_, {wp_, prec_, acc_}][r_?NumericQ, {0, 1}] :=
- mstRadialInEvaluate[{s, l, m, q, \[Epsilon], \[Nu], \[Lambda], norm}, {wp, prec, acc}, All, r];
+MSTRadialIn[s_Integer, l_Integer, m_Integer, q_, \[Epsilon]_, \[Nu]_, \[Lambda]_, norm_, {wp_, prec_, acc_}, losses_:<||>][r_?NumericQ, {0, 1}] :=
+ Block[{$functionLosses = losses}, mstRadialInEvaluate[{s, l, m, q, \[Epsilon], \[Nu], \[Lambda], norm}, {wp, prec, acc}, All, r]];
 
 (* "Up" solution: the horizon basis near the horizon (mstUpRepresentation), the Coulomb-type series
    elsewhere and wherever the horizon representation is not available *)
@@ -1308,27 +1329,27 @@ mstRadialUpEvaluate[params:{s_, l_, m_, q_, \[Epsilon]_, \[Nu]_, \[Lambda]_, nor
   prepaddedEvaluation[mstRadialUpSeriesCore, params, goals, deriv, r]
  ];
 
-MSTRadialUp[s_Integer, l_Integer, m_Integer, q_, \[Epsilon]_, \[Nu]_, \[Lambda]_, norm_, {wp_, prec_, acc_}][r_?NumericQ] :=
- mstRadialUpEvaluate[{s, l, m, q, \[Epsilon], \[Nu], \[Lambda], norm}, {wp, prec, acc}, 0, r];
+MSTRadialUp[s_Integer, l_Integer, m_Integer, q_, \[Epsilon]_, \[Nu]_, \[Lambda]_, norm_, {wp_, prec_, acc_}, losses_:<||>][r_?NumericQ] :=
+ Block[{$functionLosses = losses}, mstRadialUpEvaluate[{s, l, m, q, \[Epsilon], \[Nu], \[Lambda], norm}, {wp, prec, acc}, 0, r]];
 
-Derivative[1][MSTRadialUp[s_Integer, l_Integer, m_Integer, q_, \[Epsilon]_, \[Nu]_, \[Lambda]_, norm_, {wp_, prec_, acc_}]][r_?NumericQ] :=
- mstRadialUpEvaluate[{s, l, m, q, \[Epsilon], \[Nu], \[Lambda], norm}, {wp, prec, acc}, 1, r];
+Derivative[1][MSTRadialUp[s_Integer, l_Integer, m_Integer, q_, \[Epsilon]_, \[Nu]_, \[Lambda]_, norm_, {wp_, prec_, acc_}, losses_:<||>]][r_?NumericQ] :=
+ Block[{$functionLosses = losses}, mstRadialUpEvaluate[{s, l, m, q, \[Epsilon], \[Nu], \[Lambda], norm}, {wp, prec, acc}, 1, r]];
 
-MSTRadialUp[s_Integer, l_Integer, m_Integer, q_, \[Epsilon]_, \[Nu]_, \[Lambda]_, norm_, {wp_, prec_, acc_}][r_?NumericQ, {0, 1}] :=
- mstRadialUpEvaluate[{s, l, m, q, \[Epsilon], \[Nu], \[Lambda], norm}, {wp, prec, acc}, All, r];
+MSTRadialUp[s_Integer, l_Integer, m_Integer, q_, \[Epsilon]_, \[Nu]_, \[Lambda]_, norm_, {wp_, prec_, acc_}, losses_:<||>][r_?NumericQ, {0, 1}] :=
+ Block[{$functionLosses = losses}, mstRadialUpEvaluate[{s, l, m, q, \[Epsilon], \[Nu], \[Lambda], norm}, {wp, prec, acc}, All, r]];
 
 
 (* ::Section::Closed:: *)
 (*Second and higher derivatives*)
 
 
-Derivative[n_Integer?Positive][(MSTR:MSTRadialIn|MSTRadialUp)[s_Integer, l_Integer, m_Integer, q_, \[Epsilon]_, \[Nu]_, \[Lambda]_, norm_, {wp_, prec_, acc_}]][r0_?NumericQ] :=
+Derivative[n_Integer?Positive][(MSTR:MSTRadialIn|MSTRadialUp)[s_Integer, l_Integer, m_Integer, q_, \[Epsilon]_, \[Nu]_, \[Lambda]_, norm_, {wp_, prec_, acc_}, losses_:<||>]][r0_?NumericQ] :=
  Module[{Rderivs, R, r, i, res},
   pderivs = D[R[r_], {r_, i_}] :> D[d2R[s, l, m, q, \[Epsilon], \[Lambda], r, R], {r, i - 2}] /; i >= 2;
   Do[Derivative[i][R][r] = Collect[D[Derivative[i - 1][R][r], r] /. pderivs,{R'[r], R[r]}, Simplify];, {i, 2, n}];
   res = Derivative[n][R][r] /. {
-    R'[r] -> MSTR[s, l, m, q, \[Epsilon], \[Nu], \[Lambda], norm, {wp, prec, acc}]'[r0],
-    R[r] -> MSTR[s, l, m, q, \[Epsilon], \[Nu], \[Lambda], norm, {wp, prec, acc}][r0], r -> r0, \[Epsilon]L -> \[Epsilon], qL -> q, \[Lambda]L -> \[Lambda]};
+    R'[r] -> MSTR[s, l, m, q, \[Epsilon], \[Nu], \[Lambda], norm, {wp, prec, acc}, losses]'[r0],
+    R[r] -> MSTR[s, l, m, q, \[Epsilon], \[Nu], \[Lambda], norm, {wp, prec, acc}, losses][r0], r -> r0, \[Epsilon]L -> \[Epsilon], qL -> q, \[Lambda]L -> \[Lambda]};
   Remove[R, r];
   res
 ];
@@ -1338,20 +1359,20 @@ Derivative[n_Integer?Positive][(MSTR:MSTRadialIn|MSTRadialUp)[s_Integer, l_Integ
 (*Listable functions*)
 
 
-MSTRadialIn[s_Integer, l_Integer, m_Integer, q_, \[Epsilon]_, \[Nu]_, \[Lambda]_, norm_, {wp_, prec_, acc_}][r:{_?NumericQ..}] :=
-  Map[MSTRadialIn[s, l, m, q, \[Epsilon], \[Nu], \[Lambda], norm, {wp, prec, acc}], r];
+MSTRadialIn[s_Integer, l_Integer, m_Integer, q_, \[Epsilon]_, \[Nu]_, \[Lambda]_, norm_, {wp_, prec_, acc_}, losses_:<||>][r:{_?NumericQ..}] :=
+  Map[MSTRadialIn[s, l, m, q, \[Epsilon], \[Nu], \[Lambda], norm, {wp, prec, acc}, losses], r];
 
 
-MSTRadialUp[s_Integer, l_Integer, m_Integer, q_, \[Epsilon]_, \[Nu]_, \[Lambda]_, norm_, {wp_, prec_, acc_}][r:{_?NumericQ..}] :=
-  Map[MSTRadialUp[s, l, m, q, \[Epsilon], \[Nu], \[Lambda], norm, {wp, prec, acc}], r];
+MSTRadialUp[s_Integer, l_Integer, m_Integer, q_, \[Epsilon]_, \[Nu]_, \[Lambda]_, norm_, {wp_, prec_, acc_}, losses_:<||>][r:{_?NumericQ..}] :=
+  Map[MSTRadialUp[s, l, m, q, \[Epsilon], \[Nu], \[Lambda], norm, {wp, prec, acc}, losses], r];
 
 
-Derivative[n_][MSTRadialIn[s_Integer, l_Integer, m_Integer, q_, \[Epsilon]_, \[Nu]_, \[Lambda]_, norm_, {wp_, prec_, acc_}]][r:{_?NumericQ..}] :=
-  Map[Derivative[n][MSTRadialIn[s, l, m, q, \[Epsilon], \[Nu], \[Lambda], norm, {wp, prec, acc}]], r];
+Derivative[n_][MSTRadialIn[s_Integer, l_Integer, m_Integer, q_, \[Epsilon]_, \[Nu]_, \[Lambda]_, norm_, {wp_, prec_, acc_}, losses_:<||>]][r:{_?NumericQ..}] :=
+  Map[Derivative[n][MSTRadialIn[s, l, m, q, \[Epsilon], \[Nu], \[Lambda], norm, {wp, prec, acc}, losses]], r];
 
 
-Derivative[n_][MSTRadialUp[s_Integer, l_Integer, m_Integer, q_, \[Epsilon]_, \[Nu]_, \[Lambda]_, norm_, {wp_, prec_, acc_}]][r:{_?NumericQ..}] :=
-  Map[Derivative[n][MSTRadialUp[s, l, m, q, \[Epsilon], \[Nu], \[Lambda], norm, {wp, prec, acc}]], r];
+Derivative[n_][MSTRadialUp[s_Integer, l_Integer, m_Integer, q_, \[Epsilon]_, \[Nu]_, \[Lambda]_, norm_, {wp_, prec_, acc_}, losses_:<||>]][r:{_?NumericQ..}] :=
+  Map[Derivative[n][MSTRadialUp[s, l, m, q, \[Epsilon], \[Nu], \[Lambda], norm, {wp, prec, acc}, losses]], r];
 
 
 (* ::Section::Closed:: *)
