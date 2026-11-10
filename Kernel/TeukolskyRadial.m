@@ -193,6 +193,14 @@ mstWronskianError[R_Association, s_Integer, a_, \[Omega]_, wp_] :=
  ];
 
 
+(* The losses measured while evaluating MST solutions (keyed by series core, see withLossRecording in the MST
+   package), appended to their MSTRadialIn and MSTRadialUp as the argument those take for them *)
+attachLosses[res_Association, losses_Association] := attachLosses[#, losses] & /@ res;
+attachLosses[TeukolskyRadialFunction[s_, l_, m_, a_, \[Omega]_, assoc_Association], losses_Association] /;
+  MatchQ[assoc["RadialFunction"], _Teukolsky`MST`MST`Private`MSTRadialIn | _Teukolsky`MST`MST`Private`MSTRadialUp] && Length[assoc["RadialFunction"]] >= 9 :=
+  TeukolskyRadialFunction[s, l, m, a, \[Omega], Append[assoc, "RadialFunction" -> Append[Take[assoc["RadialFunction"], 9], losses]]];
+attachLosses[f_, _] := f;
+
 (* The unscaled MST amplitudes at working precision p, with the eigenvalue and the renormalized angular
    momentum refined to p digits (the series amplify an error in nu by roughly the number of digits they
    lose to cancellation, so nu must carry the padded precision, not merely be set to it). The refined
@@ -812,7 +820,7 @@ TeukolskyRadial[s_Integer, l_Integer, m_Integer, a_, \[Omega]_, opts:OptionsPatt
 
 
 TeukolskyRadial[s_Integer, l_Integer, m_Integer, a_, \[Omega]_, opts:OptionsPattern[]] /; AllTrue[{a, \[Omega]}, NumericQ] && (InexactNumberQ[a] || InexactNumberQ[\[Omega]]) :=
- Module[{TRF, subopts, BCs, norms, \[Nu], \[Lambda], wp, prec, acc, compute, computeParameters, computeFunctions, check, extra, wpn, tol, res, e, k, ampPadding, ampRetried},
+ Module[{TRF, subopts, BCs, norms, \[Nu], \[Lambda], wp, prec, acc, compute, computeParameters, computeFunctions, check, extra, wpn, tol, res, e, k, ampPadding, ampRetried, losses},
   (* Extract suboptions from Method to be passed on. *)
   If[ListQ[OptionValue[Method]],
     subopts = Rest[OptionValue[Method]];,
@@ -1043,7 +1051,7 @@ TeukolskyRadial[s_Integer, l_Integer, m_Integer, a_, \[Omega]_, opts:OptionsPatt
      not raise the integration goals) and reported TeukolskyRadial::acc for solutions that met the goals. *)
   If[TRF === TeukolskyRadialNumericalIntegration,
     tol = Max[If[wp === MachinePrecision, 10^-10, tol], 10^(2 - Min[prec, If[acc === Infinity, wpn - 2, acc]])]];
-  e = mstWronskianError[res, s, a, \[Omega], wp];
+  {e, losses} = Teukolsky`MST`MST`Private`withLossRecording[mstWronskianError[res, s, a, \[Omega], wp]];
   (* integration domains without a common radius: a forced check is refused, an automatic one is skipped *)
   If[MissingQ[e],
     If[OptionValue["WronskianCheck"] === True, Message[TeukolskyRadial::wcdom, res["In"]["Domain"], res["Up"]["Domain"]]; Return[$Failed]];
@@ -1054,9 +1062,13 @@ TeukolskyRadial[s_Integer, l_Integer, m_Integer, a_, \[Omega]_, opts:OptionsPatt
     Teukolsky`MST`MST`Private`setModePadding[s, l, m, a, 2 \[Omega], extra + wpn (2^k - 1)];
     res = compute[extra + wpn (2^k - 1), {"In", "Up"}];
     If[res === $Failed, Return[$Failed]];
-    e = mstWronskianError[res, s, a, \[Omega], wp];
+    {e, losses} = Teukolsky`MST`MST`Private`withLossRecording[mstWronskianError[res, s, a, \[Omega], wp]];
   ];
   If[e > tol, Message[TeukolskyRadial::acc, N[e, 2]]];
+  (* the losses measured by a check that passed go with the MST solutions, so that their later evaluations start
+     at the padding those losses require rather than at whatever the bounded loss cache holds by then (see
+     $functionLosses in the MST package) *)
+  If[e <= tol && TRF === TeukolskyRadialMST, res = attachLosses[res, losses]];
   If[ListQ[BCs], KeyTake[res, BCs], res[BCs]]
 ];
 

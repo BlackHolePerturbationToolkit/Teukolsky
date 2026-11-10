@@ -72,3 +72,22 @@ VerificationTest[
   False,
   TestID -> "Low-frequency high-l modes are not recomputed"
 ]
+
+(* A mode deep under its potential barrier at the particle: s = -2, l = m = 19 on the circular orbit with
+   Omega = (413/2000)^(3/2) at a = 1e-6, 28 digits (r0 = 4.84; the MST series lose 77 digits there). A first
+   pass of the "In" series at the working precision under-reports that loss (10 digits), so that, started there,
+   the evaluation stopped at 38 digits with R_in wrong by 1.2% and full tracked precision. That happened whenever
+   the bounded loss cache was emptied between the "Up" and the "In" evaluation at the particle, i.e. when it held
+   48 or 49 entries on entry, and gave a flux to infinity wrong by 2.4% depending on what had been computed
+   before. Reference flux from a 48-digit evaluation. *)
+VerificationTest[
+  Module[{Om = SetPrecision[413/2000, 28]^(3/2), aa = SetPrecision[10^-6, 28], orbit, flux},
+    orbit = KerrGeoOrbit[aa, (1/Om - aa)^(2/3), 0, 1];
+    Teukolsky`MST`MST`Private`$lossCache = Association[Table[{"filler", i} -> 0, {i, 48}]];
+    flux = TeukolskyPointParticleMode[-2, 19, 19, 0, 0, orbit]["Fluxes"]["Energy"]["\[ScriptCapitalI]"];
+    Abs[flux/3.433198925502557915418871407`20*^-11 - 1] < 10^-12
+  ],
+  True,
+  TestID -> "Flux of a mode under the barrier does not depend on the state of the loss cache"
+]
+
