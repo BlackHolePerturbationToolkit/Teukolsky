@@ -1236,6 +1236,9 @@ $inRepresentationCache = <||>;
    Wronskian check of TeukolskyRadial (which validates them) are therefore kept with the radial functions
    themselves, as the last argument of MSTRadialIn and MSTRadialUp, and are bound to $functionLosses while
    those functions are evaluated, where they take precedence over the cache. *)
+(* The cache holds the losses of the 50 modes and cores most recently added, and evicts the oldest entry for a
+   new one rather than being emptied when full, so that the modes evaluated last keep their predictions (it was
+   emptied at once, which dropped the entries of the mode being evaluated as well). *)
 $lossCache = <||>;
 $functionLosses = <||>;
 (* while the Wronskian check runs, the losses it measures are collected here (see withLossRecording) *)
@@ -1257,7 +1260,7 @@ prepaddedEvaluation[core_, params:{s_, l_, m_, q_, \[Epsilon]_, \[Nu]_, \[Lambda
   p0 = If[base === None, Automatic, If[wp === MachinePrecision, $MachinePrecision, wp] + base + rdep + 4];
   res = mstPaddedEvaluation[core, params, goals, deriv, r, maxTries, p0];
   If[NumericQ[$lastPaddingLoss],
-    If[Length[$lossCache] >= 50, $lossCache = <||>];
+    If[!KeyExistsQ[$lossCache, key] && Length[$lossCache] >= 50, $lossCache = Rest[$lossCache]];
     $lossCache[key] = Max[$lastPaddingLoss - rdep, 0];
     recordLoss[core, $lossCache[key]]];
   res
