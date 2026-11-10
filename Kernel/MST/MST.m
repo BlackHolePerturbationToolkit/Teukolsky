@@ -794,6 +794,14 @@ mstUpRepresentation[s_, m_, q_, \[Epsilon]_, r_] :=
   If[Abs[x - n] <= 10^(3 - Floor[If[p === MachinePrecision, $MachinePrecision, p]]), "Coulomb", "Horizon"]
  ];
 
+(* The bounded caches of this package hold the 50 entries most recently added: a new key evicts the oldest
+   entry (they used to be emptied when full, which dropped entries still in use, such as those of the mode
+   being evaluated). Associations keep the order of insertion, so the oldest entry is the first. *)
+SetAttributes[boundedInsert, HoldFirst];
+boundedInsert[cache_Symbol, key_, value_] := (
+  If[!KeyExistsQ[cache, key] && Length[cache] >= 50, cache = Rest[cache]];
+  cache[key] = value);
+
 $upHorizonCache = <||>;   (* bounded cache of {c1, c2}, keyed by the parameters and the goals *)
 
 (* the goals are part of the key: the coefficients come from the amplitude formulae, whose sums are truncated
@@ -803,8 +811,7 @@ upHorizonCoefficients[s_Integer, l_Integer, m_Integer, q_, \[Epsilon]_, \[Nu]_, 
   res = Lookup[$upHorizonCache, Key[key], None];
   If[res =!= None, Return[res]];
   res = upHorizonCoefficientsCompute[s, l, m, q, \[Epsilon], \[Nu], \[Lambda], goals];
-  If[Length[$upHorizonCache] >= 50, $upHorizonCache = <||>];
-  $upHorizonCache[key] = res
+  boundedInsert[$upHorizonCache, key, res]
  ];
 
 upHorizonCoefficientsCompute[s_Integer, l_Integer, m_Integer, q_, \[Epsilon]_, \[Nu]_, \[Lambda]_, goals_] :=
@@ -907,8 +914,7 @@ inConnectionCoefficients[s_Integer, l_Integer, m_Integer, q_, \[Epsilon]_, \[Nu]
   res = Lookup[$inConnectionCache, Key[key], None];
   If[res =!= None, Return[res]];
   res = inConnectionCoefficientsCompute[s, l, m, q, \[Epsilon], \[Nu], \[Lambda]];
-  If[Length[$inConnectionCache] >= 50, $inConnectionCache = <||>];
-  $inConnectionCache[key] = res
+  boundedInsert[$inConnectionCache, key, res]
  ];
 
 inConnectionCoefficientsCompute[s_Integer, l_Integer, m_Integer, q_, \[Epsilon]_, \[Nu]_, \[Lambda]_] :=
@@ -1092,8 +1098,7 @@ refinedParameters[s_, l_, m_, q_, \[Epsilon]_, \[Lambda]_, \[Nu]_, pp_] :=
   (* rounded down to pp; a component whose refinement fell short keeps its precision, so that the evaluations
      built on it see the shortfall (and retry or report it) instead of a value dressed up as pp digits *)
   res = If[Precision[#] >= pp, SetPrecision[#, pp], #] & /@ {\[Lambda]p, \[Nu]p};
-  If[Length[$refinedParameterCache] >= 50, $refinedParameterCache = <||>];
-  $refinedParameterCache[key] = res
+  boundedInsert[$refinedParameterCache, key, res]
  ];
 
 (* nu to pp digits, from the renormalized angular momentum computed with padded inputs, on the
@@ -1148,7 +1153,7 @@ $modePadding = <||>;
    original key is seen by the evaluations. *)
 paddingKey[s_, l_, m_, q_, \[Epsilon]_] := If[Re[\[Epsilon]] < 0, {s, l, -m, q, -Conjugate[\[Epsilon]]}, {s, l, m, q, \[Epsilon]}];
 modePadding[s_, l_, m_, q_, \[Epsilon]_] := Lookup[$modePadding, Key[paddingKey[s, l, m, q, \[Epsilon]]], 0];
-setModePadding[s_, l_, m_, q_, \[Epsilon]_, extra_] := (If[Length[$modePadding] >= 50, $modePadding = <||>]; $modePadding[paddingKey[s, l, m, q, \[Epsilon]]] = extra);
+setModePadding[s_, l_, m_, q_, \[Epsilon]_, extra_] := boundedInsert[$modePadding, paddingKey[s, l, m, q, \[Epsilon]], extra];
 
 allNumericQ[x_] := VectorQ[Flatten[{x}], NumericQ];   (* a number, or a list of numbers ({value, derivative}) *)
 
@@ -1260,8 +1265,7 @@ prepaddedEvaluation[core_, params:{s_, l_, m_, q_, \[Epsilon]_, \[Nu]_, \[Lambda
   p0 = If[base === None, Automatic, If[wp === MachinePrecision, $MachinePrecision, wp] + base + rdep + 4];
   res = mstPaddedEvaluation[core, params, goals, deriv, r, maxTries, p0];
   If[NumericQ[$lastPaddingLoss],
-    If[!KeyExistsQ[$lossCache, key] && Length[$lossCache] >= 50, $lossCache = Rest[$lossCache]];
-    $lossCache[key] = Max[$lastPaddingLoss - rdep, 0];
+    boundedInsert[$lossCache, key, Max[$lastPaddingLoss - rdep, 0]];
     recordLoss[core, $lossCache[key]]];
   res
  ];
@@ -1275,8 +1279,7 @@ mstRadialInEvaluate[params:{s_, l_, m_, q_, \[Epsilon]_, \[Nu]_, \[Lambda]_, nor
   If[cached =!= None, Return[prepaddedEvaluation[mstInCore[rep], params, goals, deriv, r]]];
   (* first evaluation of this mode: a single pass, to measure the loss *)
   res = mstPaddedEvaluation[mstInCore[rep], params, goals, deriv, r, 1];
-  If[Length[$inRepresentationCache] >= 50, $inRepresentationCache = <||>];
-  $inRepresentationCache[key] = $lastPaddingLoss;
+  boundedInsert[$inRepresentationCache, key, $lastPaddingLoss];
   recordLoss["InRepresentation", $lastPaddingLoss];
   If[$lastPaddingLoss > seriesLoss, Return[prepaddedEvaluation[mstRadialInSeriesCore, params, goals, deriv, r]]];
   (* the precision reached is judged from the tracked loss, not from res: at machine precision
