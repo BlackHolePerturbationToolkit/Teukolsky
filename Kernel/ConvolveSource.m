@@ -12,7 +12,7 @@
 (*BeginPackage*)
 
 
-BeginPackage["Teukolsky`ConvolveSource`", {"KerrGeodesics`", "KerrGeodesics`OrbitalFrequencies`"}];
+BeginPackage["Teukolsky`ConvolveSource`", {"Teukolsky`", "KerrGeodesics`", "KerrGeodesics`OrbitalFrequencies`"}];
 
 
 (* ::Subsection::Closed:: *)
@@ -40,9 +40,106 @@ wronskian[RIn_] := Module[{W, l, m, a, \[Omega]},
     ],
     W = 2 I \[Omega] RIn["Amplitudes"]["Incidence"];
   ];
-  
+
   W
 ];
+
+
+(* ::Subsection::Closed:: *)
+(*Radial functions checked through the Wronskian*)
+
+
+(* The radial functions at a point of the orbit, {R, R'} of the "In" and the "Up" solution, checked against the
+   Wronskian identity Delta^(s+1)(R_in R_up' - R_in' R_up) = W that the amplitudes below divide by. The check costs
+   a few multiplications: both solutions and their derivatives are needed at the particle anyway (s = 0 needs the
+   derivatives for it alone). It guards the amplitudes against a radial function that is wrong although its
+   tracked precision looks fine: the MST "In" series of a mode deep under its potential barrier (s = -2, l = 19,
+   m = 19, a omega = 3.6e-6 at r = 4.84, losing 77 digits) once came out wrong by 1.2% with 26 digits of tracked
+   precision, depending on what the kernel had computed before (see $functionLosses in the MST package), and gave
+   a flux to infinity wrong by 2.4% with no message. The Wronskian check of TeukolskyRadial is made at one radius
+   (2 r+) only. *)
+(* tolerance: as in TeukolskyRadial, 10^(Clip[p/4, {4, 8}] - p) at p digits for the MST series (the identity
+   loses a few digits to the cancellation of its terms); the numerically integrated solutions are held to their
+   default PrecisionGoal, p - 2, as there; at machine precision the solutions are good to about 1e-10 (static
+   modes to 6e-10), and 1e-6 is the threshold of TeukolskyRadial's own machine-precision estimate *)
+wronskianTolerance[p_, method_] := Which[
+  p === MachinePrecision, 10^-6,
+  p === Infinity, 10^-30,
+  method === "MST", 10^(Clip[p/4, {4, 8}] - p),
+  True, Max[10^(Clip[p/4, {4, 8}] - p), 10^(4 - p)]];
+
+(* the relative violation of the identity, measured against the larger of W and the size of its two terms
+   (at a complex frequency the terms are larger than W by Exp[2 |Im omega| r*]); an error that is a zero of
+   finite accuracy is taken at that accuracy *)
+wronskianDeviation[R_, r_, {i_, di_}, {u_, du_}, W_] :=
+ Module[{a = R["In"]["a"], s = R["In"]["s"], \[CapitalDelta]s, w, scale, e},
+  \[CapitalDelta]s = (r^2 - 2 r + a^2)^(s + 1);
+  w = \[CapitalDelta]s (i du - di u);
+  scale = Abs[\[CapitalDelta]s] (Abs[i du] + Abs[di u]);
+  If[!NumericQ[w] || !NumericQ[W], Return[Infinity]];
+  e = Abs[w - W]/Max[Abs[W], scale];
+  If[!NumericQ[e], Return[Infinity]];
+  If[Precision[e] === MachinePrecision || Precision[e] === Infinity, e, N[Max[Abs[e], 10^-Accuracy[e]]]]
+ ];
+wronskianDeviation[___] := Infinity;
+
+radialMethod[R_] := First[R["In"]["Method"]];
+
+radialPair[f_, r_] := f[r, {0, 1}];
+
+(* an MST solution evaluated at k times its working precision (wp = 16 at machine precision), with the
+   precision goal raised by as much (the solution itself is the last part of the TeukolskyRadialFunction,
+   which does not expose it as a property) *)
+mstRaised[F_TeukolskyRadialFunction, r_, k_] :=
+ Module[{f = F[[-1]]["RadialFunction"], goals, wp, wpn, wp2, prec2, res},
+  goals = f[[9]];
+  {wp, prec2} = goals[[1 ;; 2]];
+  wpn = If[wp === MachinePrecision, $MachinePrecision, wp];
+  wp2 = Ceiling[k wpn];
+  prec2 = If[NumericQ[prec2], prec2 + wp2 - wpn, prec2];
+  res = ReplacePart[f, 9 -> {wp2, prec2, goals[[3]]}][r, {0, 1}];
+  If[wp === MachinePrecision, N[res], res]
+ ];
+
+(* Returns <|"In" -> {R_in, R_in'}, "Up" -> {R_up, R_up'}|> at r. When the identity fails, MST solutions are
+   evaluated again at twice and four times their working precision (the failure the check exists for is a
+   loss that the precision tracking does not see, which more working precision removes); if it still fails,
+   or the solutions are not MST ones, TeukolskyPointParticleMode::wronsk is issued and the values are returned
+   with their precision lowered to the accuracy the identity shows. *)
+checkedRadial[R_, r_?NumericQ] :=
+ Module[{W = wronskian[R["In"]], in, up, p, tol, e, best, k, cand, ec, method = radialMethod[R]},
+  in = radialPair[R["In"], r];
+  up = radialPair[R["Up"], r];
+  p = Min[Precision /@ Flatten[{in, up}]];
+  tol = wronskianTolerance[p, method];
+  e = wronskianDeviation[R, r, in, up, W];
+  If[e <= tol, Return[<|"In" -> in, "Up" -> up|>]];
+  best = {e, in, up};
+  If[method === "MST",
+    Do[
+      cand = {mstRaised[R["In"], r, k], mstRaised[R["Up"], r, k]};
+      ec = wronskianDeviation[R, r, cand[[1]], cand[[2]], W];
+      If[ec < best[[1]], best = {ec, cand[[1]], cand[[2]]}];
+      If[ec <= tol, Break[]],
+    {k, {2, 4}}]];
+  {e, in, up} = best;
+  If[e <= tol,
+    (* the repaired values, at no more than the precision the first evaluation claimed *)
+    If[p =!= MachinePrecision && p =!= Infinity, {in, up} = SetPrecision[{in, up}, Min[p, Precision[{in, up}]]]];
+    Return[<|"In" -> in, "Up" -> up|>]];
+  Message[Teukolsky`TeukolskyPointParticleMode::wronsk, r, N[e, 2]];
+  If[p =!= MachinePrecision && NumericQ[e] && e > 0, {in, up} = SetPrecision[{in, up}, Max[0, Min[p, -Log10[e]]]]];
+  <|"In" -> in, "Up" -> up|>
+ ];
+
+(* checkedRadial memoised in the association held by the symbol cache, for the radial integrals of
+   eccentric and generic orbits, whose "In" and "Up" integrands are evaluated at the same radii *)
+SetAttributes[cachedRadial, HoldFirst];
+cachedRadial[cache_Symbol, R_, r_?NumericQ] := With[{v = Lookup[cache, Key[r], Missing[]]}, If[MissingQ[v], cache[r] = checkedRadial[R, r], v]];
+(* a symbolic radius (NIntegrate looks at its integrand symbolically first) leaves the functions unevaluated, as
+   it did before the check *)
+cachedRadial[cache_Symbol, R_, r_] := checkedRadial[R, r];
+checkedRadial[R_, r_] := <|"In" -> {R["In"][r], R["In"]'[r]}, "Up" -> {R["Up"][r], R["Up"]'[r]}|>;
 
 
 (* ::Subsection::Closed:: *)
@@ -90,10 +187,7 @@ ConvolveSourcePointParticleCircular[s:-2, R_, SH_, orbit_] :=
   \[CapitalDelta] = r0^2-2r0+a^2;
   Kt=(r0^2+a^2)\[Omega]-m a;
 
-  RUp = R["Up"][r0];
-  RIn = R["In"][r0];
-  dRUp = R["Up"]'[r0];
-  dRIn = R["In"]'[r0];
+  {{RIn, dRIn}, {RUp, dRUp}} = Lookup[checkedRadial[R, r0], {"In", "Up"}];
   d2RUp = (-(-\[Lambda] + 2 I r0 s 2 \[Omega] + (-2 I (-1 + r0) s (-a m + (a^2 + r0^2) \[Omega]) + (-a m + (a^2 + r0^2) \[Omega])^2)/(a^2 - 2 r0 + r0^2)) RUp - (-2 + 2 r0) (1 + s) dRUp)/(a^2 - 2 r0 + r0^2);
   d2RIn = (-(-\[Lambda] + 2 I r0 s 2 \[Omega] + (-2 I (-1 + r0) s (-a m + (a^2 + r0^2) \[Omega]) + (-a m + (a^2 + r0^2) \[Omega])^2)/(a^2 - 2 r0 + r0^2)) RIn - (-2 + 2 r0) (1 + s) dRIn)/(a^2 - 2 r0 + r0^2);
 
@@ -166,10 +260,7 @@ ConvolveSourcePointParticleSpherical[s:-2, k_Integer, R_, SH_, orbit_] :=
   \[CapitalDelta] = r0^2-2r0+a^2;
   Kt=(r0^2+a^2)\[Omega]-m a;
 
-  RUp = R["Up"][r0];
-  RIn = R["In"][r0];
-  dRUp = R["Up"]'[r0];
-  dRIn = R["In"]'[r0];
+  {{RIn, dRIn}, {RUp, dRUp}} = Lookup[checkedRadial[R, r0], {"In", "Up"}];
   d2RUp = (-(-\[Lambda] + 2 I r0 s 2 \[Omega] + (-2 I (-1 + r0) s (-a m + (a^2 + r0^2) \[Omega]) + (-a m + (a^2 + r0^2) \[Omega])^2)/(a^2 - 2 r0 + r0^2)) RUp - (-2 + 2 r0) (1 + s) dRUp)/(a^2 - 2 r0 + r0^2);
   d2RIn = (-(-\[Lambda] + 2 I r0 s 2 \[Omega] + (-2 I (-1 + r0) s (-a m + (a^2 + r0^2) \[Omega]) + (-a m + (a^2 + r0^2) \[Omega])^2)/(a^2 - 2 r0 + r0^2)) RIn - (-2 + 2 r0) (1 + s) dRIn)/(a^2 - 2 r0 + r0^2);
 
@@ -233,7 +324,7 @@ ConvolveSourcePointParticleSpherical[s:-2, k_Integer, R_, SH_, orbit_] :=
 
 
 ConvolveSourcePointParticleEccentric[s:-2, n_Integer, R_, SH_, orbit_] :=
- Module[{a, p, \[ScriptCapitalE], \[ScriptCapitalL], rpi, urpi, \[CapitalUpsilon]t, \[CapitalUpsilon]r, \[CapitalDelta]tr, \[CapitalDelta]\[Phi]r, qt0, qr0, q\[Theta]0, q\[Phi]0, m, \[Omega], \[Lambda], W, rq, \[Theta]0, urq, u\[Theta]0, S0, dS0, d2S0, L1, L2, L2S, L2p, L1Sp, L1L2S, integrand, \[Alpha]In, \[Alpha]Up, \[Xi], wpIn, wpUp, ZIn, ZUp},
+ Module[{rcache = <||>, a, p, \[ScriptCapitalE], \[ScriptCapitalL], rpi, urpi, \[CapitalUpsilon]t, \[CapitalUpsilon]r, \[CapitalDelta]tr, \[CapitalDelta]\[Phi]r, qt0, qr0, q\[Theta]0, q\[Phi]0, m, \[Omega], \[Lambda], W, rq, \[Theta]0, urq, u\[Theta]0, S0, dS0, d2S0, L1, L2, L2S, L2p, L1Sp, L1L2S, integrand, \[Alpha]In, \[Alpha]Up, \[Xi], wpIn, wpUp, ZIn, ZUp},
   a = orbit["a"];
   p = orbit["p"];
   {\[ScriptCapitalE], \[ScriptCapitalL]} = orbit /@ {"Energy", "AngularMomentum"};
@@ -270,8 +361,7 @@ ConvolveSourcePointParticleEccentric[s:-2, n_Integer, R_, SH_, orbit_] :=
   integrand[qr_, RF_]:=
    Module[{r0, R0, dR0, d2R0, ur0, rcomp, \[Theta]comp, \[CapitalDelta], Kt, \[Rho], \[Rho]bar, \[CapitalSigma], Ann0, Anmbar0, Anmbar1, Ambarmbar0, Ambarmbar1, Ambarmbar2, Cnnp1p1, Cnmbarp1p1, Cmbarmbarp1p1, Cnnm1p1, Cnmbarm1p1, Cmbarmbarm1p1, rphase, res},
     r0 = rq[qr];
-    R0   = RF[r0];
-    dR0  = RF'[r0];
+    {R0, dR0} = cachedRadial[rcache, R, r0][RF];
     d2R0 = (-(-\[Lambda] + 2 I r0 s 2 \[Omega] + (-2 I (-1 + r0) s (-a m + (a^2 + r0^2) \[Omega]) + (-a m + (a^2 + r0^2) \[Omega])^2)/(a^2 - 2 r0 + r0^2)) R0 - (-2 + 2 r0) (1 + s) dR0)/(a^2 - 2 r0 + r0^2);
 
     \[CapitalDelta] = r0^2 + a^2 - 2 r0;
@@ -303,11 +393,11 @@ ConvolveSourcePointParticleEccentric[s:-2, n_Integer, R_, SH_, orbit_] :=
     res
   ];
 
-  wpIn = Precision[integrand[0,R["In"]]];
-  wpUp = Precision[integrand[0,R["Up"]]];
+  wpIn = Precision[integrand[0,"In"]];
+  wpUp = Precision[integrand[0,"Up"]];
 
-  \[Alpha]In = 1/(2\[Pi]) Quiet[NIntegrate[integrand[qr,R["In"]], {qr, 0, \[Pi]}, Method -> {"Trapezoidal", "SymbolicProcessing"->0}, WorkingPrecision -> wpIn], NIntegrate::precw];
-  \[Alpha]Up = 1/(2\[Pi]) Quiet[NIntegrate[integrand[qr,R["Up"]], {qr, 0, \[Pi]}, Method -> {"Trapezoidal", "SymbolicProcessing"->0}, WorkingPrecision -> wpUp], NIntegrate::precw];
+  \[Alpha]In = 1/(2\[Pi]) Quiet[NIntegrate[integrand[qr,"In"], {qr, 0, \[Pi]}, Method -> {"Trapezoidal", "SymbolicProcessing"->0}, WorkingPrecision -> wpIn], NIntegrate::precw];
+  \[Alpha]Up = 1/(2\[Pi]) Quiet[NIntegrate[integrand[qr,"Up"], {qr, 0, \[Pi]}, Method -> {"Trapezoidal", "SymbolicProcessing"->0}, WorkingPrecision -> wpUp], NIntegrate::precw];
   
   \[Xi] = m(\[CapitalDelta]\[Phi]r[qr0]-q\[Phi]0) - \[Omega](\[CapitalDelta]tr[qr0]-qt0) - n qr0;
   
@@ -324,7 +414,7 @@ ConvolveSourcePointParticleEccentric[s:-2, n_Integer, R_, SH_, orbit_] :=
 
 
 ConvolveSourcePointParticleGeneric[s:-2, n_Integer, k_Integer, R_, SH_, orbit_] :=
- Module[{a, p, \[ScriptCapitalE], \[ScriptCapitalL], rpi, \[Theta]pi, urpi, u\[Theta]pi, \[CapitalUpsilon]t, \[CapitalUpsilon]r, \[CapitalUpsilon]\[Theta], \[CapitalDelta]tr, \[CapitalDelta]t\[Theta], \[CapitalDelta]\[Phi]r, \[CapitalDelta]\[Phi]\[Theta], qt0, qr0, q\[Theta]0, q\[Phi]0, m, \[Omega], \[Lambda], W, rq, \[Theta]q, urq, u\[Theta]q, integrand, integrandIn, integrandUp, \[Alpha]In, \[Alpha]Up, \[Xi], wpIn, wpUp, ZIn, ZUp},
+ Module[{rcache = <||>, a, p, \[ScriptCapitalE], \[ScriptCapitalL], rpi, \[Theta]pi, urpi, u\[Theta]pi, \[CapitalUpsilon]t, \[CapitalUpsilon]r, \[CapitalUpsilon]\[Theta], \[CapitalDelta]tr, \[CapitalDelta]t\[Theta], \[CapitalDelta]\[Phi]r, \[CapitalDelta]\[Phi]\[Theta], qt0, qr0, q\[Theta]0, q\[Phi]0, m, \[Omega], \[Lambda], W, rq, \[Theta]q, urq, u\[Theta]q, integrand, integrandIn, integrandUp, \[Alpha]In, \[Alpha]Up, \[Xi], wpIn, wpUp, ZIn, ZUp},
   a = orbit["a"];
   p = orbit["p"];
   {\[ScriptCapitalE], \[ScriptCapitalL]} = orbit /@ {"Energy", "AngularMomentum"};
@@ -351,8 +441,7 @@ ConvolveSourcePointParticleGeneric[s:-2, n_Integer, k_Integer, R_, SH_, orbit_] 
   integrand[qr_, q\[Theta]_, RF_]:=
    Module[{r0, R0, dR0, d2R0, \[Theta]0, S0, dS0, d2S0, L1, L2, L2S, L2p, L1Sp, L1L2S, ur0, u\[Theta]0, rcomp, \[Theta]comp, \[CapitalDelta], Kt, \[Rho], \[Rho]bar, \[CapitalSigma], Ann0, Anmbar0, Anmbar1, Ambarmbar0, Ambarmbar1, Ambarmbar2, Cnnp1p1, Cnmbarp1p1, Cmbarmbarp1p1, Cnnp1m1, Cnmbarp1m1, Cmbarmbarp1m1, Cnnm1p1, Cnmbarm1p1, Cmbarmbarm1p1, Cnnm1m1,Cnmbarm1m1,Cmbarmbarm1m1, rphase, \[Theta]phase, res},
     r0 = rq[qr];
-    R0   = RF[r0];
-    dR0  = RF'[r0];
+    {R0, dR0} = cachedRadial[rcache, R, r0][RF];
     d2R0 = (-(-\[Lambda] + 2 I r0 s 2 \[Omega] + (-2 I (-1 + r0) s (-a m + (a^2 + r0^2) \[Omega]) + (-a m + (a^2 + r0^2) \[Omega])^2)/(a^2 - 2 r0 + r0^2)) R0 - (-2 + 2 r0) (1 + s) dR0)/(a^2 - 2 r0 + r0^2);
   
     \[Theta]0 = \[Theta]q[q\[Theta]];
@@ -398,8 +487,8 @@ ConvolveSourcePointParticleGeneric[s:-2, n_Integer, k_Integer, R_, SH_, orbit_] 
     res
   ];
   
-  integrandIn[qr_, q\[Theta]_] := integrand[qr,q\[Theta],R["In"]];
-  integrandUp[qr_, q\[Theta]_] := integrand[qr,q\[Theta],R["Up"]];
+  integrandIn[qr_, q\[Theta]_] := integrand[qr,q\[Theta],"In"];
+  integrandUp[qr_, q\[Theta]_] := integrand[qr,q\[Theta],"Up"];
 
   wpIn = Precision[integrandIn[0, 0]];
   wpUp = Precision[integrandUp[0, 0]];
@@ -443,10 +532,7 @@ ConvolveSourcePointParticleCircular[2, R_, SH_, orbit_] :=
   d2\[CapitalDelta] = 2;
   Kt = (r0^2 + a^2) \[Omega] - m a;
 
-  RUp = R["Up"][r0];
-  RIn = R["In"][r0];
-  dRUp = R["Up"]'[r0];
-  dRIn = R["In"]'[r0];
+  {{RIn, dRIn}, {RUp, dRUp}} = Lookup[checkedRadial[R, r0], {"In", "Up"}];
   d2RUp = (-(-\[Lambda] + 2 I r0 s 2 \[Omega] + (-2 I (-1 + r0) s (-a m + (a^2 + r0^2) \[Omega]) + (-a m + (a^2 + r0^2) \[Omega])^2)/(a^2 - 2 r0 + r0^2)) RUp - (-2 + 2 r0) (1 + s) dRUp)/(a^2 - 2 r0 + r0^2);
   d2RIn = (-(-\[Lambda] + 2 I r0 s 2 \[Omega] + (-2 I (-1 + r0) s (-a m + (a^2 + r0^2) \[Omega]) + (-a m + (a^2 + r0^2) \[Omega])^2)/(a^2 - 2 r0 + r0^2)) RIn - (-2 + 2 r0) (1 + s) dRIn)/(a^2 - 2 r0 + r0^2);
   
@@ -526,10 +612,7 @@ ConvolveSourcePointParticleSpherical[2, k_Integer, R_, SH_, orbit_] :=
   d2\[CapitalDelta] = 2;
   Kt = (r0^2 + a^2) \[Omega] - m a;
 
-  RUp = R["Up"][r0];
-  RIn = R["In"][r0];
-  dRUp = R["Up"]'[r0];
-  dRIn = R["In"]'[r0];
+  {{RIn, dRIn}, {RUp, dRUp}} = Lookup[checkedRadial[R, r0], {"In", "Up"}];
   d2RUp = (-(-\[Lambda] + 2 I r0 s 2 \[Omega] + (-2 I (-1 + r0) s (-a m + (a^2 + r0^2) \[Omega]) + (-a m + (a^2 + r0^2) \[Omega])^2)/(a^2 - 2 r0 + r0^2)) RUp - (-2 + 2 r0) (1 + s) dRUp)/(a^2 - 2 r0 + r0^2);
   d2RIn = (-(-\[Lambda] + 2 I r0 s 2 \[Omega] + (-2 I (-1 + r0) s (-a m + (a^2 + r0^2) \[Omega]) + (-a m + (a^2 + r0^2) \[Omega])^2)/(a^2 - 2 r0 + r0^2)) RIn - (-2 + 2 r0) (1 + s) dRIn)/(a^2 - 2 r0 + r0^2);
   
@@ -603,7 +686,7 @@ ConvolveSourcePointParticleSpherical[2, k_Integer, R_, SH_, orbit_] :=
 
 
 ConvolveSourcePointParticleEccentric[2, n_Integer, R_, SH_, orbit_] :=
- Module[{a, p, \[ScriptCapitalE], \[ScriptCapitalL], rpi, \[Theta]pi, s, urpi, u\[Theta]pi, \[CapitalUpsilon]t, \[CapitalUpsilon]r, \[CapitalUpsilon]\[Theta], \[CapitalDelta]tr, \[CapitalDelta]t\[Theta], \[CapitalDelta]\[Phi]r, \[CapitalDelta]\[Phi]\[Theta], qt0, qr0, q\[Theta]0, q\[Phi]0, m, \[Omega], \[Lambda], W, rq, \[Theta]q, urq, u\[Theta]q, \[Theta]0, S0, dS0, d2S0, \[Delta]L\[Dagger]1, \[Delta]L\[Dagger]2, d\[Delta]L\[Dagger]2, integrand, integrandIn, integrandUp, \[Alpha]In, \[Alpha]Up, \[Xi], wpIn, wpUp, ZIn, ZUp},
+ Module[{rcache = <||>, a, p, \[ScriptCapitalE], \[ScriptCapitalL], rpi, \[Theta]pi, s, urpi, u\[Theta]pi, \[CapitalUpsilon]t, \[CapitalUpsilon]r, \[CapitalUpsilon]\[Theta], \[CapitalDelta]tr, \[CapitalDelta]t\[Theta], \[CapitalDelta]\[Phi]r, \[CapitalDelta]\[Phi]\[Theta], qt0, qr0, q\[Theta]0, q\[Phi]0, m, \[Omega], \[Lambda], W, rq, \[Theta]q, urq, u\[Theta]q, \[Theta]0, S0, dS0, d2S0, \[Delta]L\[Dagger]1, \[Delta]L\[Dagger]2, d\[Delta]L\[Dagger]2, integrand, integrandIn, integrandUp, \[Alpha]In, \[Alpha]Up, \[Xi], wpIn, wpUp, ZIn, ZUp},
   a = orbit["a"];
   p = orbit["p"];
   {\[ScriptCapitalE], \[ScriptCapitalL]} = orbit /@ {"Energy", "AngularMomentum"};
@@ -637,8 +720,7 @@ ConvolveSourcePointParticleEccentric[2, n_Integer, R_, SH_, orbit_] :=
    integrand[qr_, RF_]:=
    Module[{r0, R0, dR0, d2R0, d\[Rho]over\[Rho], d2\[Rho]over\[Rho], ur0, u\[Theta]0, rcomp, \[Theta]comp, \[CapitalDelta],d\[CapitalDelta],d2\[CapitalDelta], Kt, \[Rho], \[Rho]bar,\[CapitalDelta]2R0,d\[CapitalDelta]2R0,d2\[CapitalDelta]2R0 ,All0, Alm0, Alm1, Amm0, Amm1, Amm2, Cllp1p1, Clmp1p1, Cmmp1p1, Cllp1m1, Clmp1m1, Cmmp1m1, Cllm1p1, Clmm1p1, Cmmm1p1, Cllm1m1,Clmm1m1,Cmmm1m1, rphase, \[Theta]phase, res},
     r0 = rq[qr];
-    R0   = RF[r0];
-    dR0  = RF'[r0];
+    {R0, dR0} = cachedRadial[rcache, R, r0][RF];
     d2R0 = (-(-\[Lambda] + 2 I r0 s 2 \[Omega] + (-2 I (-1 + r0) s (-a m + (a^2 + r0^2) \[Omega]) + (-a m + (a^2 + r0^2) \[Omega])^2)/(a^2 - 2 r0 + r0^2)) R0 - (-2 + 2 r0) (1 + s) dR0)/(a^2 - 2 r0 + r0^2);
   
     \[CapitalDelta] = r0^2 + a^2 - 2 r0;
@@ -677,8 +759,8 @@ ConvolveSourcePointParticleEccentric[2, n_Integer, R_, SH_, orbit_] :=
     res
   ];
   
-  integrandIn[qr_] := integrand[qr,R["In"]];
-  integrandUp[qr_] := integrand[qr,R["Up"]];
+  integrandIn[qr_] := integrand[qr,"In"];
+  integrandUp[qr_] := integrand[qr,"Up"];
 
   wpIn = Precision[integrandIn[0]];
   wpUp = Precision[integrandUp[0]];
@@ -701,7 +783,7 @@ ConvolveSourcePointParticleEccentric[2, n_Integer, R_, SH_, orbit_] :=
 
 
 ConvolveSourcePointParticleGeneric[2, n_Integer, k_Integer, R_, SH_, orbit_] :=
- Module[{a, p, \[ScriptCapitalE], \[ScriptCapitalL], rpi, \[Theta]pi, s, urpi, u\[Theta]pi, \[CapitalUpsilon]t, \[CapitalUpsilon]r, \[CapitalUpsilon]\[Theta], \[CapitalDelta]tr, \[CapitalDelta]t\[Theta], \[CapitalDelta]\[Phi]r, \[CapitalDelta]\[Phi]\[Theta], qt0, qr0, q\[Theta]0, q\[Phi]0, m, \[Omega], \[Lambda], W, rq, \[Theta]q, urq, u\[Theta]q, integrand, integrandIn, integrandUp, \[Alpha]In, \[Alpha]Up, \[Xi], wpIn, wpUp, ZIn, ZUp},
+ Module[{rcache = <||>, a, p, \[ScriptCapitalE], \[ScriptCapitalL], rpi, \[Theta]pi, s, urpi, u\[Theta]pi, \[CapitalUpsilon]t, \[CapitalUpsilon]r, \[CapitalUpsilon]\[Theta], \[CapitalDelta]tr, \[CapitalDelta]t\[Theta], \[CapitalDelta]\[Phi]r, \[CapitalDelta]\[Phi]\[Theta], qt0, qr0, q\[Theta]0, q\[Phi]0, m, \[Omega], \[Lambda], W, rq, \[Theta]q, urq, u\[Theta]q, integrand, integrandIn, integrandUp, \[Alpha]In, \[Alpha]Up, \[Xi], wpIn, wpUp, ZIn, ZUp},
   a = orbit["a"];
   p = orbit["p"];
   {\[ScriptCapitalE], \[ScriptCapitalL]} = orbit /@ {"Energy", "AngularMomentum"};
@@ -729,8 +811,7 @@ ConvolveSourcePointParticleGeneric[2, n_Integer, k_Integer, R_, SH_, orbit_] :=
    integrand[qr_, q\[Theta]_, RF_]:=
    Module[{r0, R0, dR0, d2R0, \[Theta]0, S0, dS0, d2S0, \[Delta]L\[Dagger]1, \[Delta]L\[Dagger]2, d\[Delta]L\[Dagger]2, d\[Rho]over\[Rho], d2\[Rho]over\[Rho], ur0, u\[Theta]0, rcomp, \[Theta]comp, \[CapitalDelta],d\[CapitalDelta],d2\[CapitalDelta], Kt, \[Rho], \[Rho]bar,\[CapitalDelta]2R0,d\[CapitalDelta]2R0,d2\[CapitalDelta]2R0 ,All0, Alm0, Alm1, Amm0, Amm1, Amm2, Cllp1p1, Clmp1p1, Cmmp1p1, Cllp1m1, Clmp1m1, Cmmp1m1, Cllm1p1, Clmm1p1, Cmmm1p1, Cllm1m1,Clmm1m1,Cmmm1m1, rphase, \[Theta]phase, res},
     r0 = rq[qr];
-    R0   = RF[r0];
-    dR0  = RF'[r0];
+    {R0, dR0} = cachedRadial[rcache, R, r0][RF];
     d2R0 = (-(-\[Lambda] + 2 I r0 s 2 \[Omega] + (-2 I (-1 + r0) s (-a m + (a^2 + r0^2) \[Omega]) + (-a m + (a^2 + r0^2) \[Omega])^2)/(a^2 - 2 r0 + r0^2)) R0 - (-2 + 2 r0) (1 + s) dR0)/(a^2 - 2 r0 + r0^2);
   
     \[Theta]0 = \[Theta]q[q\[Theta]];
@@ -779,8 +860,8 @@ ConvolveSourcePointParticleGeneric[2, n_Integer, k_Integer, R_, SH_, orbit_] :=
     res
   ];
   
-  integrandIn[qr_, q\[Theta]_] := integrand[qr,q\[Theta],R["In"]];
-  integrandUp[qr_, q\[Theta]_] := integrand[qr,q\[Theta],R["Up"]];
+  integrandIn[qr_, q\[Theta]_] := integrand[qr,q\[Theta],"In"];
+  integrandUp[qr_, q\[Theta]_] := integrand[qr,q\[Theta],"Up"];
 
   wpIn = Precision[integrandIn[0, 0]];
   wpUp = Precision[integrandUp[0, 0]];
@@ -816,11 +897,7 @@ ConvolveSourcePointParticleCircular[s:(-1|+1), R_, SH_, orbit_] :=
   dS = Derivative[1,0][SH][\[Pi]/2,0];
 
   (* s = -1 radial functions *)
-  RIn = R["In"][r0];
-  ROut = R["Up"][r0];
-
-  dRIn = R["In"]'[r0];
-  dROut = R["Up"]'[r0];
+  {{RIn, dRIn}, {ROut, dROut}} = Lookup[checkedRadial[R, r0], {"In", "Up"}];
 
   (* Convert R -> P: P+1 = \[CapitalDelta] R+1 and P-1 = R-1 *)
   Which[
@@ -866,7 +943,7 @@ ConvolveSourcePointParticleCircular[s:(-1|+1), R_, SH_, orbit_] :=
 
 
 ConvolveSourcePointParticleEccentric[s:-1, n_Integer, R_, SH_, orbit_] :=
- Module[{a, p, \[ScriptCapitalE], \[ScriptCapitalL], rpi, urpi, \[CapitalUpsilon]t, \[CapitalUpsilon]r, \[CapitalDelta]tr, \[CapitalDelta]\[Phi]r, qt0, qr0, q\[Theta]0, q\[Phi]0, m, \[Omega], \[Lambda], W, rq, \[Theta]0, urq, u\[Theta]0, S0, dS0, d2S0, L1, L2, L2S, L2p, L1Sp, L1L2S, integrand, \[Alpha]In, \[Alpha]Up, \[Xi], wpIn, wpUp, ZIn, ZUp},
+ Module[{rcache = <||>, a, p, \[ScriptCapitalE], \[ScriptCapitalL], rpi, urpi, \[CapitalUpsilon]t, \[CapitalUpsilon]r, \[CapitalDelta]tr, \[CapitalDelta]\[Phi]r, qt0, qr0, q\[Theta]0, q\[Phi]0, m, \[Omega], \[Lambda], W, rq, \[Theta]0, urq, u\[Theta]0, S0, dS0, d2S0, L1, L2, L2S, L2p, L1Sp, L1L2S, integrand, \[Alpha]In, \[Alpha]Up, \[Xi], wpIn, wpUp, ZIn, ZUp},
   a = orbit["a"];
   p = orbit["p"];
   {\[ScriptCapitalE], \[ScriptCapitalL]} = orbit /@ {"Energy", "AngularMomentum"};
@@ -897,8 +974,7 @@ ConvolveSourcePointParticleEccentric[s:-1, n_Integer, R_, SH_, orbit_] :=
   integrand[qr_, RF_]:=
    Module[{r0, R0, dR0, ur0, rcomp, \[Theta]comp, \[CapitalDelta], Kt, \[Rho], \[Rho]bar, \[CapitalSigma], An0, Ambar0, Ambar1, Cnp1, Cmbarp1, Cnm1, Cmbarm1, rphase, res},
     r0 = rq[qr];
-    R0   = RF[r0];
-    dR0  = RF'[r0];
+    {R0, dR0} = cachedRadial[rcache, R, r0][RF];
     
     \[CapitalDelta] = r0^2 + a^2 - 2 r0;
     Kt = (r0^2 + a^2) \[Omega] - m a;
@@ -925,11 +1001,11 @@ ConvolveSourcePointParticleEccentric[s:-1, n_Integer, R_, SH_, orbit_] :=
     res
   ];
 
-  wpIn = Precision[integrand[0,R["In"]]];
-  wpUp = Precision[integrand[0,R["Up"]]];
+  wpIn = Precision[integrand[0,"In"]];
+  wpUp = Precision[integrand[0,"Up"]];
 
-  \[Alpha]In = 1/(2\[Pi]) Quiet[NIntegrate[integrand[qr,R["In"]], {qr, 0, \[Pi]}, Method -> {"Trapezoidal", "SymbolicProcessing"->0}, WorkingPrecision -> wpIn], NIntegrate::precw];
-  \[Alpha]Up = 1/(2\[Pi]) Quiet[NIntegrate[integrand[qr,R["Up"]], {qr, 0, \[Pi]}, Method -> {"Trapezoidal", "SymbolicProcessing"->0}, WorkingPrecision -> wpUp], NIntegrate::precw];
+  \[Alpha]In = 1/(2\[Pi]) Quiet[NIntegrate[integrand[qr,"In"], {qr, 0, \[Pi]}, Method -> {"Trapezoidal", "SymbolicProcessing"->0}, WorkingPrecision -> wpIn], NIntegrate::precw];
+  \[Alpha]Up = 1/(2\[Pi]) Quiet[NIntegrate[integrand[qr,"Up"], {qr, 0, \[Pi]}, Method -> {"Trapezoidal", "SymbolicProcessing"->0}, WorkingPrecision -> wpUp], NIntegrate::precw];
   
   \[Xi] = m(\[CapitalDelta]\[Phi]r[qr0]-q\[Phi]0) - \[Omega](\[CapitalDelta]tr[qr0]-qt0) - n qr0;
   
@@ -973,10 +1049,7 @@ ConvolveSourcePointParticleSpherical[s:-1, k_Integer, R_, SH_, orbit_] :=
   \[CapitalDelta] = r0^2-2r0+a^2;
   Kt=(r0^2+a^2)\[Omega]-m a;
 
-  RUp = R["Up"][r0];
-  RIn = R["In"][r0];
-  dRUp = R["Up"]'[r0];
-  dRIn = R["In"]'[r0];
+  {{RIn, dRIn}, {RUp, dRUp}} = Lookup[checkedRadial[R, r0], {"In", "Up"}];
   
   integrand[q\[Theta]_, {R0_, dR0_}]:=
    Module[{\[Theta]0, S0, dS0, L1,  u\[Theta]0, rcomp, \[Theta]comp, \[Rho], \[Rho]bar, \[CapitalSigma], An0, Ambar0, Ambar1, Cnp1, Cmbarp1, Cnm1, Cmbarm1, \[Theta]phase, res},
@@ -1028,7 +1101,7 @@ ConvolveSourcePointParticleSpherical[s:-1, k_Integer, R_, SH_, orbit_] :=
 
 
 ConvolveSourcePointParticleGeneric[-1, n_Integer, k_Integer, R_, SH_, orbit_] :=
- Module[{a, p, \[ScriptCapitalE], \[ScriptCapitalL], rpi, \[Theta]pi, urpi, u\[Theta]pi, \[CapitalUpsilon]t, \[CapitalUpsilon]r, \[CapitalUpsilon]\[Theta], \[CapitalDelta]tr, \[CapitalDelta]t\[Theta], \[CapitalDelta]\[Phi]r, \[CapitalDelta]\[Phi]\[Theta], qt0, qr0, q\[Theta]0, q\[Phi]0, m, \[Omega], \[Lambda], W, rq, \[Theta]q, urq, u\[Theta]q, integrand, integrandIn, integrandUp, \[Alpha]In, \[Alpha]Up, \[Xi], wpIn, wpUp, ZIn, ZUp},
+ Module[{rcache = <||>, a, p, \[ScriptCapitalE], \[ScriptCapitalL], rpi, \[Theta]pi, urpi, u\[Theta]pi, \[CapitalUpsilon]t, \[CapitalUpsilon]r, \[CapitalUpsilon]\[Theta], \[CapitalDelta]tr, \[CapitalDelta]t\[Theta], \[CapitalDelta]\[Phi]r, \[CapitalDelta]\[Phi]\[Theta], qt0, qr0, q\[Theta]0, q\[Phi]0, m, \[Omega], \[Lambda], W, rq, \[Theta]q, urq, u\[Theta]q, integrand, integrandIn, integrandUp, \[Alpha]In, \[Alpha]Up, \[Xi], wpIn, wpUp, ZIn, ZUp},
   a = orbit["a"];
   p = orbit["p"];
   {\[ScriptCapitalE], \[ScriptCapitalL]} = orbit /@ {"Energy", "AngularMomentum"};
@@ -1055,8 +1128,7 @@ ConvolveSourcePointParticleGeneric[-1, n_Integer, k_Integer, R_, SH_, orbit_] :=
   integrand[qr_, q\[Theta]_, RF_]:=
    Module[{r0, R0, dR0, \[Theta]0, S0, dS0, L1, ur0, u\[Theta]0, rcomp, \[Theta]comp, \[CapitalDelta], Kt, \[Rho], \[Rho]bar, \[CapitalSigma], An0, Ambar0, Ambar1, Cnp1p1, Cmbarp1p1, Cnp1m1, Cmbarp1m1, Cnm1p1, Cmbarm1p1, Cnm1m1,Cmbarm1m1, rphase, \[Theta]phase, res},
     r0 = rq[qr];
-    R0   = RF[r0];
-    dR0  = RF'[r0];
+    {R0, dR0} = cachedRadial[rcache, R, r0][RF];
       
     \[Theta]0 = \[Theta]q[q\[Theta]];
     S0 = SH[\[Theta]0, 0];
@@ -1092,8 +1164,8 @@ ConvolveSourcePointParticleGeneric[-1, n_Integer, k_Integer, R_, SH_, orbit_] :=
     res
   ];
   
-  integrandIn[qr_, q\[Theta]_] := integrand[qr,q\[Theta],R["In"]];
-  integrandUp[qr_, q\[Theta]_] := integrand[qr,q\[Theta],R["Up"]];
+  integrandIn[qr_, q\[Theta]_] := integrand[qr,q\[Theta],"In"];
+  integrandUp[qr_, q\[Theta]_] := integrand[qr,q\[Theta],"Up"];
 
   wpIn = Precision[integrandIn[0, 0]];
   wpUp = Precision[integrandUp[0, 0]];
@@ -1144,10 +1216,7 @@ ConvolveSourcePointParticleSpherical[s:1, k_Integer, R_, SH_, orbit_] :=
   \[CapitalDelta]p = 2(r0-1);
   Kt=(r0^2+a^2)\[Omega]-m a;
 
-  RUp = R["Up"][r0];
-  RIn = R["In"][r0];
-  dRUp = R["Up"]'[r0];
-  dRIn = R["In"]'[r0];
+  {{RIn, dRIn}, {RUp, dRUp}} = Lookup[checkedRadial[R, r0], {"In", "Up"}];
   
   integrand[q\[Theta]_, {R0_, dR0_}]:=
    Module[{\[Theta]0, S0, dS0, L1,  u\[Theta]0, rcomp, \[Theta]comp, \[Rho], \[Rho]bar, \[CapitalSigma], Al0, Am0, Am1, Clp1, Cmp1, Clm1, Cmm1, \[Theta]phase, res},
@@ -1199,7 +1268,7 @@ ConvolveSourcePointParticleSpherical[s:1, k_Integer, R_, SH_, orbit_] :=
 
 
 ConvolveSourcePointParticleEccentric[1, n_Integer, R_, SH_, orbit_] :=
- Module[{a, p, \[ScriptCapitalE], \[ScriptCapitalL], rpi, \[Theta]pi, s, urpi, u\[Theta]pi, \[CapitalUpsilon]t, \[CapitalUpsilon]r, \[CapitalUpsilon]\[Theta], \[CapitalDelta]tr, \[CapitalDelta]t\[Theta], \[CapitalDelta]\[Phi]r, \[CapitalDelta]\[Phi]\[Theta], qt0, qr0, q\[Theta]0, q\[Phi]0, m, \[Omega], \[Lambda], W, rq, \[Theta]q, urq, u\[Theta]0, \[Theta]0, S0, dS0, L1, integrand, integrandIn, integrandUp, \[Alpha]In, \[Alpha]Up, \[Xi], wpIn, wpUp, ZIn, ZUp},
+ Module[{rcache = <||>, a, p, \[ScriptCapitalE], \[ScriptCapitalL], rpi, \[Theta]pi, s, urpi, u\[Theta]pi, \[CapitalUpsilon]t, \[CapitalUpsilon]r, \[CapitalUpsilon]\[Theta], \[CapitalDelta]tr, \[CapitalDelta]t\[Theta], \[CapitalDelta]\[Phi]r, \[CapitalDelta]\[Phi]\[Theta], qt0, qr0, q\[Theta]0, q\[Phi]0, m, \[Omega], \[Lambda], W, rq, \[Theta]q, urq, u\[Theta]0, \[Theta]0, S0, dS0, L1, integrand, integrandIn, integrandUp, \[Alpha]In, \[Alpha]Up, \[Xi], wpIn, wpUp, ZIn, ZUp},
   a = orbit["a"];
   p = orbit["p"];
   {\[ScriptCapitalE], \[ScriptCapitalL]} = orbit /@ {"Energy", "AngularMomentum"};
@@ -1231,8 +1300,7 @@ ConvolveSourcePointParticleEccentric[1, n_Integer, R_, SH_, orbit_] :=
    integrand[qr_, RF_]:=
    Module[{r0, R0, dR0, ur0, rcomp, \[Theta]comp, \[CapitalDelta],\[CapitalDelta]p, Kt, \[Rho], \[Rho]bar, Al0, Am0, Am1, Clp1, Cmp1, Clm1, Cmm1, rphase, \[Theta]phase, res},
     r0 = rq[qr];
-    R0   = RF[r0];
-    dR0  = RF'[r0];
+    {R0, dR0} = cachedRadial[rcache, R, r0][RF];
     u\[Theta]0 =0;
     \[CapitalDelta] = r0^2 + a^2 - 2 r0;
 	\[CapitalDelta]p=2(r0-1);	
@@ -1259,8 +1327,8 @@ ConvolveSourcePointParticleEccentric[1, n_Integer, R_, SH_, orbit_] :=
     res
   ];
   
-  integrandIn[qr_] := integrand[qr,R["In"]];
-  integrandUp[qr_] := integrand[qr,R["Up"]];
+  integrandIn[qr_] := integrand[qr,"In"];
+  integrandUp[qr_] := integrand[qr,"Up"];
 
   wpIn = Precision[integrandIn[0]];
   wpUp = Precision[integrandUp[0]];
@@ -1283,7 +1351,7 @@ ConvolveSourcePointParticleEccentric[1, n_Integer, R_, SH_, orbit_] :=
 
 
 ConvolveSourcePointParticleGeneric[1, n_Integer, k_Integer, R_, SH_, orbit_] :=
- Module[{a, p, \[ScriptCapitalE], \[ScriptCapitalL], rpi, \[Theta]pi, urpi, u\[Theta]pi, \[CapitalUpsilon]t, \[CapitalUpsilon]r, \[CapitalUpsilon]\[Theta], \[CapitalDelta]tr, \[CapitalDelta]t\[Theta], \[CapitalDelta]\[Phi]r, \[CapitalDelta]\[Phi]\[Theta], qt0, qr0, q\[Theta]0, q\[Phi]0, m, \[Omega], \[Lambda], W, rq, \[Theta]q, urq, u\[Theta]q, integrand, integrandIn, integrandUp, \[Alpha]In, \[Alpha]Up, \[Xi], wpIn, wpUp, ZIn, ZUp},
+ Module[{rcache = <||>, a, p, \[ScriptCapitalE], \[ScriptCapitalL], rpi, \[Theta]pi, urpi, u\[Theta]pi, \[CapitalUpsilon]t, \[CapitalUpsilon]r, \[CapitalUpsilon]\[Theta], \[CapitalDelta]tr, \[CapitalDelta]t\[Theta], \[CapitalDelta]\[Phi]r, \[CapitalDelta]\[Phi]\[Theta], qt0, qr0, q\[Theta]0, q\[Phi]0, m, \[Omega], \[Lambda], W, rq, \[Theta]q, urq, u\[Theta]q, integrand, integrandIn, integrandUp, \[Alpha]In, \[Alpha]Up, \[Xi], wpIn, wpUp, ZIn, ZUp},
   a = orbit["a"];
   p = orbit["p"];
   {\[ScriptCapitalE], \[ScriptCapitalL]} = orbit /@ {"Energy", "AngularMomentum"};
@@ -1310,8 +1378,7 @@ ConvolveSourcePointParticleGeneric[1, n_Integer, k_Integer, R_, SH_, orbit_] :=
   integrand[qr_, q\[Theta]_, RF_]:=
    Module[{r0, R0, dR0, \[Theta]0, S0, dS0, L1, ur0, u\[Theta]0, rcomp, \[Theta]comp, \[CapitalDelta], \[CapitalDelta]p, Kt, \[Rho], \[Rho]bar, \[CapitalSigma], Al0, Am0, Am1, Clp1p1, Cmp1p1, Clp1m1, Cmp1m1, Clm1p1, Cmm1p1, Clm1m1,Cmm1m1, rphase, \[Theta]phase, res},
     r0 = rq[qr];
-    R0   = RF[r0];
-    dR0  = RF'[r0];
+    {R0, dR0} = cachedRadial[rcache, R, r0][RF];
       
     \[Theta]0 = \[Theta]q[q\[Theta]];
     S0 = SH[\[Theta]0, 0];
@@ -1348,8 +1415,8 @@ ConvolveSourcePointParticleGeneric[1, n_Integer, k_Integer, R_, SH_, orbit_] :=
     res
   ];
   
-  integrandIn[qr_, q\[Theta]_] := integrand[qr,q\[Theta],R["In"]];
-  integrandUp[qr_, q\[Theta]_] := integrand[qr,q\[Theta],R["Up"]];
+  integrandIn[qr_, q\[Theta]_] := integrand[qr,q\[Theta],"In"];
+  integrandUp[qr_, q\[Theta]_] := integrand[qr,q\[Theta],"Up"];
 
   wpIn = Precision[integrandIn[0, 0]];
   wpUp = Precision[integrandUp[0, 0]];
@@ -1386,8 +1453,7 @@ ConvolveSourcePointParticleCircular[0, R_, SH_, orbit_] :=
 
   W = wronskian[R["In"]];
 
-  RIn = R["In"][r0];
-  RUp = R["Up"][r0];
+  {RIn, RUp} = First /@ Lookup[checkedRadial[R, r0], {"In", "Up"}];
   S = SH[\[Pi]/2,0];
 
   \[Alpha] = -4 \[Pi] r0^2  S;
@@ -1429,8 +1495,7 @@ ConvolveSourcePointParticleSpherical[0, k_Integer, R_, SH_, orbit_] :=
 
   W = wronskian[R["In"]];
 
-  RIn = R["In"][r0];
-  RUp = R["Up"][r0];
+  {RIn, RUp} = First /@ Lookup[checkedRadial[R, r0], {"In", "Up"}];
 
   II2[q\[Theta]_] := -8 Pi SH[\[Theta]q[q\[Theta]], 0] Cos[(\[Omega] \[CapitalDelta]t\[Theta][q\[Theta]] - m \[CapitalDelta]\[Phi]\[Theta][q\[Theta]] + k q\[Theta])];
   wp12 = Precision[II2[0]];
@@ -1463,7 +1528,7 @@ ConvolveSourcePointParticleSpherical[0, k_Integer, R_, SH_, orbit_] :=
 
 
 ConvolveSourcePointParticleEccentric[0, n_Integer, R_, S_, orbit_] :=
- Module[{a, p, rpi, rq, \[Theta]0, qt0, qr0, q\[Theta]0, q\[Phi]0, \[Xi], W, \[Alpha]1In, \[Alpha]1Up, S0, m, \[Omega], \[CapitalUpsilon]t, \[CapitalUpsilon]r, \[CapitalDelta]tr, \[CapitalDelta]\[Phi]r, II1In, II1Up, wpIn, wpUp, ZIn, ZUp},
+ Module[{rcache = <||>, a, p, rpi, rq, \[Theta]0, qt0, qr0, q\[Theta]0, q\[Phi]0, \[Xi], W, \[Alpha]1In, \[Alpha]1Up, S0, m, \[Omega], \[CapitalUpsilon]t, \[CapitalUpsilon]r, \[CapitalDelta]tr, \[CapitalDelta]\[Phi]r, II1In, II1Up, wpIn, wpUp, ZIn, ZUp},
   a = orbit["a"];
   p = orbit["p"];
   rpi = orbit["Trajectory"][[2]];
@@ -1482,8 +1547,8 @@ ConvolveSourcePointParticleEccentric[0, n_Integer, R_, S_, orbit_] :=
 
   S0 = S[\[Theta]0, 0];
   
-  II1In[qr_] := -8 Pi(rq[qr]^2+a^2 Cos[\[Theta]0]^2) R["In"][rq[qr]] Cos[(\[Omega] \[CapitalDelta]tr[qr] - m \[CapitalDelta]\[Phi]r[qr] + n qr)];
-  II1Up[qr_] := -8 Pi(rq[qr]^2+a^2 Cos[\[Theta]0]^2) R["Up"][rq[qr]] Cos[(\[Omega] \[CapitalDelta]tr[qr] - m \[CapitalDelta]\[Phi]r[qr] + n qr)];
+  II1In[qr_] := -8 Pi(rq[qr]^2+a^2 Cos[\[Theta]0]^2) First[cachedRadial[rcache, R, rq[qr]]["In"]] Cos[(\[Omega] \[CapitalDelta]tr[qr] - m \[CapitalDelta]\[Phi]r[qr] + n qr)];
+  II1Up[qr_] := -8 Pi(rq[qr]^2+a^2 Cos[\[Theta]0]^2) First[cachedRadial[rcache, R, rq[qr]]["Up"]] Cos[(\[Omega] \[CapitalDelta]tr[qr] - m \[CapitalDelta]\[Phi]r[qr] + n qr)];
 
   wpIn = Precision[II1In[0]];
   wpUp = Precision[II1Up[0]];
@@ -1506,7 +1571,7 @@ ConvolveSourcePointParticleEccentric[0, n_Integer, R_, S_, orbit_] :=
 
 
 ConvolveSourcePointParticleGeneric[0, n_Integer, k_Integer, R_, SH_, orbit_] :=
-Module[{a, p, rpi, \[Theta]pi, rq, \[Theta]q, qt0, qr0, q\[Theta]0, q\[Phi]0, \[Xi], W, \[Alpha]1In, \[Alpha]1Up, \[Alpha]2, \[Alpha]3In, \[Alpha]3Up, \[Alpha]4, m, \[Omega], \[CapitalUpsilon]t, \[CapitalUpsilon]r, \[CapitalUpsilon]\[Theta], \[CapitalDelta]tr, \[CapitalDelta]t\[Theta], \[CapitalDelta]\[Phi]r, \[CapitalDelta]\[Phi]\[Theta], II1In, II1Up, II2, II3In, II3Up, II4, wp12, wp34, ZIn, ZUp},
+Module[{rcache = <||>, a, p, rpi, \[Theta]pi, rq, \[Theta]q, qt0, qr0, q\[Theta]0, q\[Phi]0, \[Xi], W, \[Alpha]1In, \[Alpha]1Up, \[Alpha]2, \[Alpha]3In, \[Alpha]3Up, \[Alpha]4, m, \[Omega], \[CapitalUpsilon]t, \[CapitalUpsilon]r, \[CapitalUpsilon]\[Theta], \[CapitalDelta]tr, \[CapitalDelta]t\[Theta], \[CapitalDelta]\[Phi]r, \[CapitalDelta]\[Phi]\[Theta], II1In, II1Up, II2, II3In, II3Up, II4, wp12, wp34, ZIn, ZUp},
   a = orbit["a"];
   p = orbit["p"];
   {rpi, \[Theta]pi} = orbit["Trajectory"][[2;;3]];
@@ -1523,8 +1588,8 @@ Module[{a, p, rpi, \[Theta]pi, rq, \[Theta]q, qt0, qr0, q\[Theta]0, q\[Phi]0, \[
 
   W = wronskian[R["In"]];
 
-  II1In[qr_] := 2 rq[qr]^2 R["In"][rq[qr]] Cos[(\[Omega] \[CapitalDelta]tr[qr] - m \[CapitalDelta]\[Phi]r[qr] + n qr)];
-  II1Up[qr_] := 2 rq[qr]^2 R["Up"][rq[qr]] Cos[(\[Omega] \[CapitalDelta]tr[qr] - m \[CapitalDelta]\[Phi]r[qr] + n qr)];
+  II1In[qr_] := 2 rq[qr]^2 First[cachedRadial[rcache, R, rq[qr]]["In"]] Cos[(\[Omega] \[CapitalDelta]tr[qr] - m \[CapitalDelta]\[Phi]r[qr] + n qr)];
+  II1Up[qr_] := 2 rq[qr]^2 First[cachedRadial[rcache, R, rq[qr]]["Up"]] Cos[(\[Omega] \[CapitalDelta]tr[qr] - m \[CapitalDelta]\[Phi]r[qr] + n qr)];
   II2[q\[Theta]_] := -8 Pi SH[\[Theta]q[q\[Theta]], 0] Cos[(\[Omega] \[CapitalDelta]t\[Theta][q\[Theta]] - m \[CapitalDelta]\[Phi]\[Theta][q\[Theta]] + k q\[Theta])];
   wp12 = Precision[{II1In[0], II1Up[0], II2[0]}];
   \[Alpha]1In = 1/(2\[Pi]) Quiet[NIntegrate[II1In[qr], {qr,0,\[Pi]}, Method -> {"Trapezoidal", "SymbolicProcessing"->0}, WorkingPrecision -> wp12], NIntegrate::precw];
@@ -1533,8 +1598,8 @@ Module[{a, p, rpi, \[Theta]pi, rq, \[Theta]q, qt0, qr0, q\[Theta]0, q\[Phi]0, \[
 
   If[a == 0,
     \[Alpha]3In = \[Alpha]3Up = \[Alpha]4 = 0;,
-    II3In[qr_] := 2 R["In"][rq[qr]] Cos[(\[Omega] \[CapitalDelta]tr[qr] - m \[CapitalDelta]\[Phi]r[qr] + n qr)];
-    II3Up[qr_] := 2 R["Up"][rq[qr]] Cos[(\[Omega] \[CapitalDelta]tr[qr] - m \[CapitalDelta]\[Phi]r[qr] + n qr)];
+    II3In[qr_] := 2 First[cachedRadial[rcache, R, rq[qr]]["In"]] Cos[(\[Omega] \[CapitalDelta]tr[qr] - m \[CapitalDelta]\[Phi]r[qr] + n qr)];
+    II3Up[qr_] := 2 First[cachedRadial[rcache, R, rq[qr]]["Up"]] Cos[(\[Omega] \[CapitalDelta]tr[qr] - m \[CapitalDelta]\[Phi]r[qr] + n qr)];
     II4[q\[Theta]_] := -8 Pi a^2 Cos[\[Theta]q[q\[Theta]]]^2 SH[\[Theta]q[q\[Theta]], 0] Cos[(\[Omega] \[CapitalDelta]t\[Theta][q\[Theta]] - m \[CapitalDelta]\[Phi]\[Theta][q\[Theta]] + k q\[Theta])];
     wp34 = Precision[{II3In[0], II3Up[0], II4[0]}];
     \[Alpha]3In = 1/(2\[Pi]) Quiet[NIntegrate[II3In[qr], {qr,0,\[Pi]}, Method -> {"Trapezoidal", "SymbolicProcessing"->0}, WorkingPrecision -> wp34], NIntegrate::precw];
